@@ -254,12 +254,12 @@ impl StreamingContract {
         if refund > 0 {
             token_client.transfer(&env.current_contract_address(), &stream.sender, &refund);
         }
+        // Decrement reputation for stream cancellation to penalize bad-faith stream churn.
+        storage::decrement_reputation(&env, &stream.sender);
         env.events().publish(
             (Symbol::new(&env, "StreamCancelled"), stream_id),
             (stream.sender, stream.recipient, stream.token, claimable, refund),
         );
-        // Decrement reputation for stream cancellation to penalize bad-faith stream churn.
-        storage::decrement_reputation(&env, &stream.sender);
     }
 
     /// Pull-based auto-renewal (issue #8 fix, with keeper authorization in #821).

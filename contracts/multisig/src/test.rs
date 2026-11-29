@@ -2,27 +2,10 @@
 
 use super::*;
 use soroban_sdk::{
-    contract, contractimpl, symbol_short,
+    contract, contractimpl,
     testutils::{Address as _, Events},
-    Address, Bytes, Env, TryFromVal, Vec,
+    Address, Env, TryFromVal,
 };
-
-/// Minimal execution target: a zero-argument entry point that records that it
-/// was invoked, so tests can observe that `approve()` actually executed.
-#[contract]
-pub struct MockTarget;
-
-#[contractimpl]
-impl MockTarget {
-    pub fn ping(env: Env) {
-        let count: u32 = env.storage().instance().get(&symbol_short!("pings")).unwrap_or(0);
-        env.storage().instance().set(&symbol_short!("pings"), &(count + 1));
-    }
-
-    pub fn pings(env: Env) -> u32 {
-        env.storage().instance().get(&symbol_short!("pings")).unwrap_or(0)
-    }
-}
 
 /// Counts events emitted by `contract` whose first topic is `name`.
 fn count_events(env: &Env, contract: &Address, name: &str) -> u32 {
@@ -53,10 +36,10 @@ fn env_with_auth() -> Env {
 /// and `retry()`. The `should_fail` flag is stored in instance storage so a
 /// test can flip it between invocations.
 #[contract]
-pub struct MockTarget;
+pub struct MockFailableTarget;
 
 #[contractimpl]
-impl MockTarget {
+impl MockFailableTarget {
     pub fn set_should_fail(env: Env, should_fail: bool) {
         env.storage().instance().set(&"fail", &should_fail);
     }
@@ -72,30 +55,6 @@ impl MockTarget {
         }
         42u32
     }
-}
-
-fn has_event(env: &Env, contract: &Address, topic: Symbol) -> bool {
-    env.events().all().iter().any(|(addr, topics, _)| {
-        if &addr != contract {
-            return false;
-        }
-        let expected: Vec<Val> = Vec::from_array(env, [topic.into_val(env)]);
-        topics == expected
-    })
-}
-
-fn count_event(env: &Env, contract: &Address, topic: Symbol) -> usize {
-    env.events()
-        .all()
-        .iter()
-        .filter(|(addr, topics, _)| {
-            if &addr != contract {
-                return false;
-            }
-            let expected: Vec<Val> = Vec::from_array(env, [topic.into_val(env)]);
-            topics == expected
-        })
-        .count()
 }
 
 #[test]
@@ -539,6 +498,67 @@ fn test_set_admin_clears_stale_pending_admin() {
     // Attempting to accept transfer fails because no pending admin exists
     let res = c.try_accept_transfer_admin();
     assert_eq!(res, Err(Ok(MultiSigError::NoPendingAdminTransfer)));
+}
+
+// ── External-call dispatch: `approve`/`retry` targeting another contract ───
+
+#[test]
+fn approve_executes_external_call_and_emits_completion() {
+    let env = env_with_auth();
+    let id = env.register(MultiSigContract, ());
+    let c = MultiSigContractClient::new(&env, &id);
+    let target_id = env.register(MockFailableTarget, ());
+
+    let owner = Address::generate(&env);
+    c.initialize(&Vec::from_array(&env, [owner.clone()]), &1u32);
+
+    let function = Symbol::new(&env, "run");
+    let intent_id = c.propose(
+        &owner,
+        &target_id,
+        &function,
+        &soroban_sdk::Bytes::new(&env),
+        &1000u64,
+    );
+
+    let executed = c.approve(&owner, &intent_id);
+    assert!(executed);
+    assert_eq!(count_events(&env, &id, "ExecutionCompleted"), 1);
+    assert_eq!(c.get_intent(&intent_id).status, super::IntentStatus::Executed);
+}
+
+#[test]
+fn approve_reports_failed_external_call_and_retry_can_then_succeed() {
+    let env = env_with_auth();
+    let id = env.register(MultiSigContract, ());
+    let c = MultiSigContractClient::new(&env, &id);
+    let target_id = env.register(MockFailableTarget, ());
+    let target_client = MockFailableTargetClient::new(&env, &target_id);
+
+    let owner = Address::generate(&env);
+    c.initialize(&Vec::from_array(&env, [owner.clone()]), &1u32);
+
+    target_client.set_should_fail(&true);
+
+    let function = Symbol::new(&env, "run");
+    let intent_id = c.propose(
+        &owner,
+        &target_id,
+        &function,
+        &soroban_sdk::Bytes::new(&env),
+        &1000u64,
+    );
+
+    let executed = c.approve(&owner, &intent_id);
+    assert!(executed);
+    assert_eq!(count_events(&env, &id, "ExecutionFailed"), 1);
+    assert_eq!(c.get_intent(&intent_id).status, super::IntentStatus::Failed);
+
+    // Fix the target and retry: the same intent now executes successfully.
+    target_client.set_should_fail(&false);
+    let retried = c.retry(&owner, &intent_id);
+    assert!(retried);
+    assert_eq!(c.get_intent(&intent_id).status, super::IntentStatus::Executed);
 }
 
 

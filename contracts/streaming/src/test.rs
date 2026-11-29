@@ -1150,16 +1150,25 @@ fn test_unrelated_address_can_call_bump_ttl() {
             .get_ttl(&DataKey::Stream(stream_id))
     });
 
-    // Advance TTL near expiry
-    t.set_seq(t.seq() + ttl_before - 40);
+    // Advance so only 40 ledgers of TTL remain — below LEDGER_THRESHOLD, so
+    // bump_ttl's extend_ttl call is expected to actually extend it.
+    let remaining_before_bump = 40;
+    t.set_seq(t.seq() + ttl_before - remaining_before_bump);
 
-    // A third party (neither sender nor recipient) calls bump_ttl
-    let third_party = Address::generate(&t.env);
-    t.env.mock_auths(&[]); // No auth required
-    let result = t.client().try_bump_ttl(&stream_id);
+    // A third party (neither sender nor recipient) calls bump_ttl. No
+    // address is passed in — and none is required, since bump_ttl takes no
+    // caller argument and never calls `require_auth`.
+    t.client().bump_ttl(&stream_id);
 
-    // Should succeed and emit TtlBumped event
-    assert!(result.is_ok());
+    // Check events before any further `as_contract` calls — each one is a
+    // synthetic contract invocation that clears the env's event log, so the
+    // event from `bump_ttl` must be read first.
+    let event = t.env.events().all().iter().find_map(|(_, topics, data)| {
+        let topic: soroban_sdk::Symbol = topics.get(0)?.into_val(&t.env);
+        (topic == soroban_sdk::Symbol::new(&t.env, "TtlBumped"))
+            .then(|| data.clone())
+    });
+    assert!(event.is_some(), "TtlBumped event should have been emitted");
 
     let extended_ttl = t.env.as_contract(&t.contract, || {
         t.env
@@ -1167,15 +1176,10 @@ fn test_unrelated_address_can_call_bump_ttl() {
             .persistent()
             .get_ttl(&DataKey::Stream(stream_id))
     });
-    assert!(extended_ttl > ttl_before - 40, "TTL should have been extended");
-
-    // Verify the event was emitted
-    let event = t.env.events().all().iter().find_map(|(_, topics, data)| {
-        let topic: soroban_sdk::Symbol = topics.get(0)?.into_val(&t.env);
-        (topic == soroban_sdk::Symbol::new(&t.env, "TtlBumped"))
-            .then(|| data.clone())
-    });
-    assert!(event.is_some(), "TtlBumped event should have been emitted");
+    assert!(
+        extended_ttl > remaining_before_bump,
+        "TTL should have been extended"
+    );
 }
 
 #[test]

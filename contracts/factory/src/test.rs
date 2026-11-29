@@ -1,6 +1,7 @@
 #![cfg(test)]
 
 use super::*;
+use std::vec;
 use soroban_sdk::{
     testutils::{Address as _, Events, Ledger, MockAuth, MockAuthInvoke},
     Address, BytesN, Env, IntoVal, String, TryFromVal,

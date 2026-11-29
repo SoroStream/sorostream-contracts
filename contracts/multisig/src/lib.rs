@@ -41,7 +41,7 @@ mod test;
 use soroban_sdk::{
     contract, contractimpl, contracterror, contracttype,
     xdr::FromXdr,
-    Address, Bytes, Env, Symbol, TryFromVal, Val, Vec,
+    Address, Bytes, Env, Error, Symbol, TryFromVal, Val, Vec,
 };
 
 // ── Storage keys ──────────────────────────────────────────────────────────────
@@ -197,12 +197,12 @@ fn owner_count(env: &Env) -> u32 {
 
 /// Returns every intent id proposed by `proposer` (any status).
 fn proposer_intents_key(env: &Env, proposer: &Address) -> (Symbol, Address) {
-    (Symbol::new(env, "pi"), proposer.clone())
+    (Symbol::new(env, PROPOSER_INTENTS_KEY), proposer.clone())
 }
 
 /// Returns every intent id targeting `target` (any status).
 fn target_intents_key(env: &Env, target: &Address) -> (Symbol, Address) {
-    (Symbol::new(env, "ti"), target.clone())
+    (Symbol::new(env, TARGET_INTENTS_KEY), target.clone())
 }
 
 fn append_intent_index(env: &Env, key: (Symbol, Address), id: u64) {
@@ -476,7 +476,9 @@ impl MultiSigContract {
         if !is_owner(&env, &proposer) {
             return Err(MultiSigError::NotOwner);
         }
-        decode_calldata(&env, &calldata)?;
+        // `propose` performs no validation of `calldata` — see the module
+        // doc comment. Decoding (and rejecting `InvalidCalldata`) happens at
+        // `approve`/`retry` time, right before the decoded args are used.
 
         // Reject an expiry that is not strictly in the future. Otherwise the
         // intent would be dead on arrival: `approve` rejects it immediately
@@ -594,8 +596,8 @@ impl MultiSigContract {
                 }
                 return Ok(true);
             }
-            match env.try_invoke_contract::<Val>(&intent.target, &intent.function, args) {
-                Ok(_) => {
+            match env.try_invoke_contract::<Val, Error>(&intent.target, &intent.function, args) {
+                Ok(Ok(_)) => {
                     intent.status = IntentStatus::Executed;
                     save_intent(&env, &intent);
 
@@ -604,13 +606,17 @@ impl MultiSigContract {
                         (),
                     );
                 }
-                Err(e) => {
+                // The target contract's error type is unknown to this
+                // contract, so its value isn't a meaningful typed payload to
+                // publish — the event's topic/intent_id, not its data, is
+                // what signals the failure.
+                Ok(Err(_)) | Err(_) => {
                     intent.status = IntentStatus::Failed;
                     save_intent(&env, &intent);
 
                     env.events().publish(
                         (Symbol::new(&env, "ExecutionFailed"), intent_id),
-                        e,
+                        (),
                     );
                 }
             }
@@ -670,8 +676,8 @@ impl MultiSigContract {
                 }
             };
         }
-        match env.try_invoke_contract::<Val>(&intent.target, &intent.function, args) {
-            Ok(_) => {
+        match env.try_invoke_contract::<Val, Error>(&intent.target, &intent.function, args) {
+            Ok(Ok(_)) => {
                 intent.status = IntentStatus::Executed;
                 save_intent(&env, &intent);
 
@@ -682,13 +688,15 @@ impl MultiSigContract {
 
                 Ok(true)
             }
-            Err(e) => {
+            // See the matching branch in `approve` for why the target
+            // contract's error value isn't published as the event's data.
+            Ok(Err(_)) | Err(_) => {
                 // Leave the intent in `Failed` so it remains retryable.
                 save_intent(&env, &intent);
 
                 env.events().publish(
                     (Symbol::new(&env, "ExecutionFailed"), intent_id),
-                    e,
+                    (),
                 );
 
                 Ok(false)

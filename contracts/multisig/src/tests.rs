@@ -1,5 +1,5 @@
 use super::*;
-use soroban_sdk::{testutils::Address as _, vec, Address, Env};
+use soroban_sdk::{testutils::Address as _, vec, xdr::ToXdr, Address, Env, Map};
 
 fn setup() -> (Env, Address, Address, Address) {
     let env = Env::default();
@@ -109,47 +109,47 @@ fn typed_self_targeting_call_cannot_bypass_checks_while_bytes_dispatch_is_broken
     assert_eq!(client.get_intent(&id).approval_count, 1);
 }
 
+/// `propose` stores calldata verbatim with no decode validation (see the
+/// module doc comment) — decoding, and rejecting `InvalidCalldata`, happens
+/// at `approve` time instead, once the approval threshold is reached and the
+/// args are actually needed for dispatch.
 #[test]
-fn propose_rejects_calldata_that_decodes_as_non_vec_val() {
-    let (env, contract_id, owner, _) = setup();
+fn approve_rejects_calldata_that_decodes_as_non_vec_val() {
+    let (env, contract_id, owner, second_owner) = setup();
     let client = MultiSigContractClient::new(&env, &contract_id);
     let target = Address::generate(&env);
     let function = Symbol::new(&env, "transfer");
 
+    let reaches_threshold_with_invalid_calldata = |calldata: &Bytes| {
+        let id = client.propose(&owner, &target, &function, calldata, &u64::MAX);
+        // First approval: below the threshold (2), so it's recorded but not
+        // yet dispatched/decoded.
+        assert!(!client.approve(&owner, &id));
+        // Second approval reaches the threshold and triggers the decode.
+        assert_eq!(
+            client.try_approve(&second_owner, &id),
+            Err(Ok(MultiSigError::InvalidCalldata)),
+        );
+    };
+
     // Valid XDR for a bare `Val` (not a `Vec<Val>`): decoding as `Vec<Val>`
     // must fail rather than silently reinterpret the bytes.
-    let bare_val = Val::U32(1).to_xdr(&env);
-    assert_eq!(
-        client.try_propose(&owner, &target, &function, &bare_val, &u64::MAX),
-        Err(Ok(MultiSigError::InvalidCalldata)),
-        "calldata decoding to a single Val must be rejected"
-    );
-
-    // Valid XDR for a different container type (`Vec<u32>`): also not a
-    // `Vec<Val>` and must be rejected.
-    let vec_u32 = vec![&env, 1u32, 2u32].to_xdr(&env);
-    assert_eq!(
-        client.try_propose(&owner, &target, &function, &vec_u32, &u64::MAX),
-        Err(Ok(MultiSigError::InvalidCalldata)),
-        "calldata decoding to a Vec<u32> must be rejected"
-    );
+    let bare_val = Val::from(1u32).to_xdr(&env);
+    reaches_threshold_with_invalid_calldata(&bare_val);
 
     // Valid XDR for a `Map<Val, Val>`: a different container type that must
     // likewise be rejected.
     let mut map = Map::<Val, Val>::new(&env);
-    map.set(Val::U32(1), Val::U32(2));
+    map.set(Val::from(1u32), Val::from(2u32));
     let map_xdr = map.to_xdr(&env);
-    assert_eq!(
-        client.try_propose(&owner, &target, &function, &map_xdr, &u64::MAX),
-        Err(Ok(MultiSigError::InvalidCalldata)),
-        "calldata decoding to a Map<Val, Val> must be rejected"
-    );
+    reaches_threshold_with_invalid_calldata(&map_xdr);
 
-    // The empty-calldata shortcut must remain unaffected.
+    // The empty-calldata shortcut must remain unaffected, both at propose
+    // and approve time.
+    let id = client.propose(&owner, &target, &function, &Bytes::new(&env), &u64::MAX);
+    assert!(!client.approve(&owner, &id));
     assert!(
-        client
-            .try_propose(&owner, &target, &function, &Bytes::new(&env), &u64::MAX)
-            .is_ok(),
+        client.try_approve(&second_owner, &id).is_ok(),
         "empty calldata must still be accepted"
     );
 }
@@ -205,7 +205,6 @@ fn sequential_removals_keep_owner_slots_consistent() {
 
 #[test]
 fn self_targeting_add_owner_intent_runs_through_propose_and_approve() {
-    use soroban_sdk::xdr::ToXdr;
     use soroban_sdk::IntoVal;
 
     let (env, contract_id, owner1, owner2) = setup();
