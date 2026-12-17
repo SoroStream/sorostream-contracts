@@ -1564,6 +1564,7 @@ name = "sorostream-factory"
 version = "0.1.0"
 dependencies = [
  "soroban-sdk",
+ "sorostream-multisig",
 ]
 
 [[package]]

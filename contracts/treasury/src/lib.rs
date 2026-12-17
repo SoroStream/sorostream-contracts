@@ -795,14 +795,37 @@ mod test {
         assert_eq!(result, Err(Ok(TreasuryError::LpPoolNotConfigured)));
     }
 
+    /// Issue #1108: a `treasury_bps` above 10_000 (over 100%) must be
+    /// explicitly rejected rather than silently accepted and later causing
+    /// an underflow / nonsensical split in `distribute`. The previously
+    /// configured split must survive each rejected call unchanged, and the
+    /// 10_000 boundary itself remains valid.
     #[test]
     fn test_set_treasury_split_returns_typed_error() {
         let t = setup();
         let c = TreasuryContractClient::new(&t.env, &t.treasury_id);
         c.initialize(&t.admin);
 
-        let result = c.try_set_treasury_split(&10_001);
-        assert_eq!(result, Err(Ok(TreasuryError::InvalidTreasurySplit)));
+        c.set_treasury_split(&2_500);
+        assert_eq!(c.get_treasury_split(), 2_500);
+
+        for invalid in [10_001u32, 20_000, u32::MAX] {
+            let result = c.try_set_treasury_split(&invalid);
+            assert_eq!(
+                result,
+                Err(Ok(TreasuryError::InvalidTreasurySplit)),
+                "treasury_bps={invalid} must be rejected"
+            );
+            assert_eq!(
+                c.get_treasury_split(),
+                2_500,
+                "rejected treasury_bps={invalid} must not change the split"
+            );
+        }
+
+        // Exactly 100% is the valid upper boundary.
+        c.set_treasury_split(&10_000);
+        assert_eq!(c.get_treasury_split(), 10_000);
     }
 
     #[test]
