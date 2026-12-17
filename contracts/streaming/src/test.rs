@@ -1347,3 +1347,71 @@ fn test_reputation_not_credited_for_cancelled_one_shot_stream() {
     client.cancel(&stream_id);
     assert_eq!(client.get_reputation(&t.sender), 0);
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #1074: zero-length duration rejected consistently by all three
+// stream-creation entry points.
+//
+// Note on actual behaviour: none of the three entry points returns a typed
+// error for this — each panics on an assert, and the messages differ
+// (create_stream/sponsor_stream take start/end timestamps, so a zero-length
+// duration is end_time == start_time; propose_stream takes an explicit
+// duration). These mirrored tests pin that all three reject the input before
+// any tokens move, rather than assuming a shared error variant that does not
+// exist.
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+#[should_panic(expected = "end_time must be after start_time")]
+fn test_create_stream_zero_length_duration_rejected() {
+    let t = TestEnv::new();
+    let client = t.client();
+    let start = t.now();
+    client.create_stream(
+        &t.sender,
+        &t.recipient,
+        &t.token,
+        &1_000_i128,
+        &start,
+        &start, // end_time == start_time => zero-length duration
+        &false,
+    );
+}
+
+#[test]
+#[should_panic(expected = "end_time must be after start_time")]
+fn test_sponsor_stream_zero_length_duration_rejected() {
+    let t = TestEnv::new();
+    let client = t.client();
+    let sponsor = Address::generate(&t.env);
+    StellarAssetClient::new(&t.env, &t.token).mint(&sponsor, &10_000);
+    let start = t.now();
+    client.sponsor_stream(
+        &t.sender,
+        &t.recipient,
+        &t.token,
+        &1_000_i128,
+        &start,
+        &start, // end_time == start_time => zero-length duration
+        &false,
+        &sponsor,
+    );
+}
+
+#[test]
+#[should_panic(expected = "duration must be positive")]
+fn test_propose_stream_zero_length_duration_rejected() {
+    let t = TestEnv::new();
+    let client = t.client();
+    let cosigner = Address::generate(&t.env);
+    client.propose_stream(
+        &t.sender,
+        &t.recipient,
+        &t.token,
+        &1_000_i128,
+        &0u64, // zero-length duration
+        &false,
+        &cosigner,
+        &100u32,
+    );
+}
