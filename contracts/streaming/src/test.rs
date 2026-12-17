@@ -1347,3 +1347,41 @@ fn test_reputation_not_credited_for_cancelled_one_shot_stream() {
     client.cancel(&stream_id);
     assert_eq!(client.get_reputation(&t.sender), 0);
 }
+
+#[test]
+fn test_get_claimable_identical_before_and_after_noop_bump_ttl() {
+    // Issue #1103: bump_ttl is a storage-lifetime-only operation. The
+    // claimable amount at a fixed ledger timestamp must be bit-for-bit
+    // identical immediately before and immediately after calling it.
+    let t = TestEnv::new();
+    let client = t.client();
+    let start = t.now();
+    let stream_id = client.create_stream(
+        &t.sender,
+        &t.recipient,
+        &t.token,
+        &1_000_i128,
+        &start,
+        &(start + 1_000),
+        &false,
+    );
+
+    // Mid-stream, so claimable is a non-trivial partial amount.
+    t.set_time(start + 400);
+    let before = client.get_claimable(&stream_id);
+    assert_eq!(before, 400);
+
+    client.bump_ttl(&stream_id);
+
+    // Same timestamp: no time has passed, so any difference could only
+    // come from bump_ttl coupling into the economics.
+    let after = client.get_claimable(&stream_id);
+    assert_eq!(after, before);
+
+    // The stream record itself is likewise untouched.
+    let stream = client.get_stream(&stream_id);
+    assert_eq!(stream.deposit, 1_000);
+    assert_eq!(stream.claimed, 0);
+    assert_eq!(stream.start_time, start);
+    assert_eq!(stream.end_time, start + 1_000);
+}
