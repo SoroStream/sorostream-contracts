@@ -815,4 +815,61 @@ mod test {
             "second migrate must fail because the implementation's idempotency \
              flag is set; the proxy has no guard of its own");
     }
+
+    /// Issue #1076: proxy upgrade + multisig calldata targeting a function
+    /// that only exists on the new implementation.
+    ///
+    /// Actual behaviour documented here: `upgrade()` only records the new
+    /// implementation hash/version — the proxy does not forward calls to an
+    /// implementation contract. So a multisig intent targeting a
+    /// new-implementation-only entry point on the proxy fails both before
+    /// and after the upgrade (intent marked Failed), while an intent
+    /// targeting an entry point the proxy itself exposes (`get_impl_hash`)
+    /// executes and observes the upgraded hash.
+    #[test]
+    fn test_proxy_upgrade_then_multisig_targets_new_impl_function() {
+        use sorostream_multisig::{IntentStatus, MultiSigContract, MultiSigContractClient};
+
+        let (env, contract_id, admin, impl_hash) = setup();
+        let proxy = ProxyContractClient::new(&env, &contract_id);
+        proxy.initialize(&admin, &impl_hash, &1u32);
+
+        let multisig_id = env.register(MultiSigContract, ());
+        let multisig = MultiSigContractClient::new(&env, &multisig_id);
+        let owner = Address::generate(&env);
+        multisig.initialize(&soroban_sdk::vec![&env, owner.clone()], &1u32);
+
+        let new_fn = Symbol::new(&env, "new_impl_function");
+        let empty = soroban_sdk::Bytes::new(&env);
+
+        // Pre-upgrade: the new-implementation function is not reachable.
+        let intent = multisig.propose(&owner, &contract_id, &new_fn, &empty, &u64::MAX);
+        assert!(multisig.approve(&owner, &intent));
+        assert_eq!(multisig.get_intent(&intent).status, IntentStatus::Failed);
+
+        // Upgrade the proxy to the new implementation hash.
+        let new_hash = BytesN::from_array(&env, &[2u8; 32]);
+        proxy.upgrade(&new_hash, &1u32, &2u32);
+        assert_eq!(proxy.get_impl_hash(), new_hash);
+        assert_eq!(proxy.get_storage_version(), 2u32);
+
+        // Post-upgrade regression check: because the proxy records the hash
+        // but does not forward calls, the new-implementation-only function
+        // is still not reachable through the proxy address.
+        let intent2 = multisig.propose(&owner, &contract_id, &new_fn, &empty, &u64::MAX);
+        assert!(multisig.approve(&owner, &intent2));
+        assert_eq!(multisig.get_intent(&intent2).status, IntentStatus::Failed);
+
+        // Contrast: a function the proxy itself exposes executes via
+        // multisig forwarding after the upgrade.
+        let intent3 = multisig.propose(
+            &owner,
+            &contract_id,
+            &Symbol::new(&env, "get_impl_hash"),
+            &empty,
+            &u64::MAX,
+        );
+        assert!(multisig.approve(&owner, &intent3));
+        assert_eq!(multisig.get_intent(&intent3).status, IntentStatus::Executed);
+    }
 }
