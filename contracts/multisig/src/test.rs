@@ -561,4 +561,77 @@ fn approve_reports_failed_external_call_and_retry_can_then_succeed() {
     assert_eq!(c.get_intent(&intent_id).status, super::IntentStatus::Executed);
 }
 
+// Issue #1078: a multisig intent transfers governance admin to the multisig.
+#[test]
+fn multisig_intent_transfers_governance_admin_to_multisig_itself() {
+    use soroban_sdk::{xdr::ToXdr, IntoVal, Val};
+    use sorostream_governance::{GovernanceContract, GovernanceContractClient};
 
+    let env = env_with_auth();
+    let multisig_id = env.register(MultiSigContract, ());
+    let multisig = MultiSigContractClient::new(&env, &multisig_id);
+    let owner1 = Address::generate(&env);
+    let owner2 = Address::generate(&env);
+    multisig.initialize(
+        &Vec::from_array(&env, [owner1.clone(), owner2.clone()]),
+        &2u32,
+    );
+
+    let governance_id = env.register(GovernanceContract, ());
+    let governance = GovernanceContractClient::new(&env, &governance_id);
+    let old_admin = Address::generate(&env);
+    let guardian = Address::generate(&env);
+    let token = Address::generate(&env);
+    governance.initialize(&old_admin, &guardian, &token, &100u64, &10u64, &0u64, &0u64);
+    assert_ne!(old_admin, multisig_id);
+
+    let encode_address = |addr: &Address| {
+        let args: Vec<Val> = Vec::from_array(&env, [addr.clone().into_val(&env)]);
+        args.to_xdr(&env)
+    };
+    let governance_admin = |key: &str| -> Option<Address> {
+        env.as_contract(&governance_id, || {
+            env.storage()
+                .instance()
+                .get(&Symbol::new(&env, key))
+        })
+    };
+
+    // Step 1: owners propose and approve (2-of-2) an intent whose target is
+    // governance.propose_admin(multisig_address).
+    let propose_id = multisig.propose(
+        &owner1,
+        &governance_id,
+        &Symbol::new(&env, "propose_admin"),
+        &encode_address(&multisig_id),
+        &1000u64,
+    );
+    assert!(!multisig.approve(&owner1, &propose_id));
+    assert!(multisig.approve(&owner2, &propose_id));
+    assert_eq!(
+        multisig.get_intent(&propose_id).status,
+        super::IntentStatus::Executed
+    );
+    // The transfer is only proposed at this point: old admin remains in
+    // place and the multisig is recorded as the pending admin.
+    assert_eq!(governance_admin("admin"), Some(old_admin.clone()));
+    assert_eq!(governance_admin("pending_admin"), Some(multisig_id.clone()));
+
+    // Step 2: a second multisig intent calls governance.accept_admin with
+    // the multisig's own address, completing the handoff.
+    let accept_id = multisig.propose(
+        &owner2,
+        &governance_id,
+        &Symbol::new(&env, "accept_admin"),
+        &encode_address(&multisig_id),
+        &1000u64,
+    );
+    assert!(!multisig.approve(&owner1, &accept_id));
+    assert!(multisig.approve(&owner2, &accept_id));
+    assert_eq!(
+        multisig.get_intent(&accept_id).status,
+        super::IntentStatus::Executed
+    );
+    assert_eq!(governance_admin("admin"), Some(multisig_id.clone()));
+    assert_eq!(governance_admin("pending_admin"), None);
+}

@@ -592,3 +592,76 @@ fn test_get_active_deployed_contracts_missing_info_treated_as_active() {
     // Verify the info is indeed missing.
     assert!(c.get_deployment_info(&second).is_none());
 }
+
+// Issue #1079: factory admin and deployed stream admin are independent.
+#[test]
+fn factory_admin_transfer_does_not_cascade_to_stream_admin() {
+    use sorostream_stream::{SoroStreamContract, SoroStreamContractClient};
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    // Two different, independently managed admins.
+    let factory_admin = Address::generate(&env);
+    let new_factory_admin = Address::generate(&env);
+    let stream_admin = Address::generate(&env);
+    assert_ne!(factory_admin, stream_admin);
+    assert_ne!(new_factory_admin, stream_admin);
+
+    let factory_id = env.register(StreamFactory, ());
+    let factory = StreamFactoryClient::new(&env, &factory_id);
+    factory.initialize(&factory_admin);
+
+    // A stream contract administered by stream_admin (not the factory admin).
+    let stream_id = env.register(SoroStreamContract, ());
+    let stream = SoroStreamContractClient::new(&env, &stream_id);
+    stream.initialize(&stream_admin, &String::from_str(&env, "1.0.0"));
+    assert_eq!(stream.get_admin(), stream_admin);
+
+    // Deploy a child through the factory under the original factory admin.
+    let wasm_hash = upload_child_wasm(&env);
+    let child = factory.deploy_stream_contract(
+        &factory_admin,
+        &wasm_hash,
+        &fake_salt(&env, 107),
+        &None::<String>,
+    );
+    assert_eq!(factory.get_deployment_info(&child).unwrap().deployer, factory_admin);
+
+    // Transfer only the factory admin.
+    factory.propose_admin(&new_factory_admin);
+    factory.accept_admin(&new_factory_admin);
+    assert_eq!(factory.get_admin(), Some(new_factory_admin.clone()));
+
+    // The stream contract's admin is untouched by the factory transfer.
+    assert_eq!(stream.get_admin(), stream_admin);
+    assert_eq!(factory.get_deployment_info(&child).unwrap().deployer, factory_admin);
+
+    // The factory transfer is real: the old factory admin can no longer
+    // deploy, while the new factory admin can.
+    let old_admin_attempt = factory.try_deploy_stream_contract(
+        &factory_admin,
+        &wasm_hash,
+        &fake_salt(&env, 108),
+        &None::<String>,
+    );
+    assert_eq!(old_admin_attempt, Err(Ok(FactoryError::Unauthorized)));
+    factory.deploy_stream_contract(
+        &new_factory_admin,
+        &wasm_hash,
+        &fake_salt(&env, 109),
+        &None::<String>,
+    );
+
+    // Stream admin rights also remain with stream_admin alone: the new
+    // factory admin cannot exercise them, stream_admin still can.
+    let assignee = Address::generate(&env);
+    assert!(stream
+        .try_assign_analytics_role(&new_factory_admin, &assignee)
+        .is_err());
+    stream.assign_analytics_role(&stream_admin, &assignee);
+    let holders = stream.get_role_holders();
+    assert_eq!(holders.super_admin, Some(stream_admin.clone()));
+    assert_eq!(holders.analytics, Some(assignee));
+    assert_eq!(stream.get_admin(), stream_admin);
+}

@@ -1564,6 +1564,7 @@ name = "sorostream-factory"
 version = "0.1.0"
 dependencies = [
  "soroban-sdk",
+ "sorostream-stream",
 ]
 
 [[package]]
@@ -1578,6 +1579,7 @@ name = "sorostream-multisig"
 version = "0.1.0"
 dependencies = [
  "soroban-sdk",
+ "sorostream-governance",
 ]
 
 [[package]]

@@ -86,6 +86,19 @@ pub fn check_oracle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::{contract, contractimpl};
+
+    /// Malformed/compromised feed that reports a negative price (issue #1081).
+    #[contract]
+    struct NegativePriceOracle;
+
+    #[contractimpl]
+    impl NegativePriceOracle {
+        pub fn get_price(_env: Env, _token: Address) -> i128 {
+            -42
+        }
+    }
 
     #[test]
     fn nonpositive_prices_are_rejected_with_the_same_error() {
@@ -95,6 +108,33 @@ mod tests {
         );
         assert_eq!(
             assert_price_within_bounds(100, -1, 10_000),
+            Err(StreamError::InvalidSlippage)
+        );
+    }
+    // Issue #1081: a feed reporting a negative price is rejected outright,
+    // before any deviation percentage is computed against it.
+    #[test]
+    fn negative_price_feed_is_rejected_by_fetch_and_check_oracle() {
+        let env = Env::default();
+        let oracle_id = env.register(NegativePriceOracle, ());
+        let token = Address::generate(&env);
+
+        assert_eq!(
+            fetch_price(&env, &oracle_id, &token),
+            Err(StreamError::InvalidSlippage)
+        );
+        // Even with a generous deviation bound, check_oracle must not turn
+        // the negative price into a (nonsensical) deviation result.
+        assert_eq!(
+            check_oracle(&env, &oracle_id, &token, 100, 10_000),
+            Err(StreamError::InvalidSlippage)
+        );
+        assert_eq!(
+            assert_price_within_bounds(100, -42, 10_000),
+            Err(StreamError::InvalidSlippage)
+        );
+        assert_eq!(
+            assert_price_within_bounds(-100, 100, 10_000),
             Err(StreamError::InvalidSlippage)
         );
     }
