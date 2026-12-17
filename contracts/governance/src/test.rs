@@ -563,3 +563,121 @@ fn test_queue_with_zero_quorum_snapshot_passes_on_any_positive_margin() {
         "Zero-quorum proposal with zero votes is a 0-vs-0 tie and must Defeat"
     );
 }
+
+// ── Issue #1084: non-trivial token decimals ──────────────────────────────────
+//
+// Governance must compare `proposal_threshold` and `quorum` against raw
+// token units (the `balance()` return value) without assuming the
+// 7-decimal Stellar-native default. This mock token reports a configurable
+// `decimals()` while implementing only the `balance`/`transfer` surface
+// governance actually calls, so any hidden decimal scaling in governance
+// would show up as a threshold/quorum mismatch at 2 or 18 decimals.
+mod mock_token {
+    use soroban_sdk::{contract, contractimpl, Address, Env, Symbol};
+
+    #[contract]
+    pub struct MockToken;
+
+    fn balance_key(env: &Env, id: &Address) -> (Symbol, Address) {
+        (Symbol::new(env, "bal"), id.clone())
+    }
+
+    #[contractimpl]
+    impl MockToken {
+        pub fn initialize(env: Env, decimals: u32) {
+            env.storage()
+                .instance()
+                .set(&Symbol::new(&env, "dec"), &decimals);
+        }
+
+        pub fn decimals(env: Env) -> u32 {
+            env.storage()
+                .instance()
+                .get(&Symbol::new(&env, "dec"))
+                .unwrap_or(7)
+        }
+
+        pub fn mint(env: Env, to: Address, amount: i128) {
+            let key = balance_key(&env, &to);
+            let balance: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+            env.storage().persistent().set(&key, &(balance + amount));
+        }
+
+        pub fn balance(env: Env, id: Address) -> i128 {
+            env.storage()
+                .persistent()
+                .get(&balance_key(&env, &id))
+                .unwrap_or(0)
+        }
+
+        pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+            from.require_auth();
+            let from_key = balance_key(&env, &from);
+            let from_balance: i128 =
+                env.storage().persistent().get(&from_key).unwrap_or(0);
+            assert!(from_balance >= amount, "insufficient mock balance");
+            env.storage()
+                .persistent()
+                .set(&from_key, &(from_balance - amount));
+            let to_key = balance_key(&env, &to);
+            let to_balance: i128 = env.storage().persistent().get(&to_key).unwrap_or(0);
+            env.storage()
+                .persistent()
+                .set(&to_key, &(to_balance + amount));
+        }
+    }
+}
+
+#[test]
+fn test_create_proposal_and_quorum_use_raw_units_regardless_of_decimals() {
+    // 2 and 18 decimals bracket the 7-decimal Stellar-native default in
+    // both directions; raw-unit behaviour must be identical for both.
+    for decimals in [2u32, 18u32] {
+        let env = env_with_auth();
+        let id = env.register(GovernanceContract, ());
+        let c = GovernanceContractClient::new(&env, &id);
+
+        let admin = Address::generate(&env);
+        let guardian = Address::generate(&env);
+        let token_id = env.register(mock_token::MockToken, ());
+        let token = mock_token::MockTokenClient::new(&env, &token_id);
+        token.initialize(&decimals);
+        assert_eq!(token.decimals(), decimals);
+
+        // Threshold and quorum are denominated in raw token units.
+        let threshold = 1_000u64;
+        let quorum = 500u64;
+        c.initialize(&admin, &guardian, &token_id, &threshold, &quorum, &0u64, &0u64);
+        env.ledger().set_timestamp(1_000);
+
+        let proposer = Address::generate(&env);
+        let target = Address::generate(&env);
+        let function = soroban_sdk::Symbol::new(&env, "dummy");
+        let calldata: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::Vec::new(&env);
+
+        // One raw unit below the threshold cannot propose, at any decimals.
+        token.mint(&proposer, &((threshold - 1) as i128));
+        let result = c.try_create_proposal(&proposer, &target, &function, &calldata);
+        assert_eq!(result, Err(Ok(GovernanceError::InsufficientTokens)));
+
+        // Exactly `threshold` raw units can propose. If governance scaled
+        // by decimals (e.g. assumed 7 and adjusted), this balance would be
+        // mispriced by orders of magnitude at 2 or 18 decimals.
+        token.mint(&proposer, &1);
+        let prop_id = c.create_proposal(&proposer, &target, &function, &calldata);
+        assert_eq!(c.get_proposal(&prop_id).quorum, quorum);
+
+        // Vote weight is the raw balance too: exactly `quorum` raw units
+        // escrowed, counted, and sufficient to queue.
+        let voter = Address::generate(&env);
+        token.mint(&voter, &(quorum as i128));
+        c.vote(&voter, &prop_id, &true);
+        assert_eq!(token.balance(&voter), 0);
+        assert_eq!(token.balance(&id), quorum as i128);
+        assert_eq!(c.get_proposal(&prop_id).votes_for, quorum);
+
+        env.ledger().set_timestamp(env.ledger().timestamp() + 1_000_000);
+        c.queue(&prop_id);
+        assert_eq!(c.get_proposal(&prop_id).status, ProposalStatus::Queued);
+    }
+}

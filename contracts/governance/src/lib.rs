@@ -10,6 +10,27 @@
 //! 4. After the 48-hour timelock the proposal is executable via `execute`.
 //! 5. The guardian may `veto` a queued proposal before it executes.
 //! A proposer may withdraw their proposal while it is still active.
+//!
+//! ## Voting power: read live, then escrowed (issue #1085)
+//!
+//! Token balances are **read live** — there is no snapshot at
+//! `create_proposal` time and no cached weight:
+//!
+//! * `create_proposal` calls the token's `balance(proposer)` at that moment
+//!   and compares it with `proposal_threshold`. Nothing is transferred or
+//!   locked; the proposer keeps their tokens.
+//! * `vote` calls `balance(voter)` at vote time, so tokens acquired after
+//!   the proposal was created (but before voting) **do** count toward that
+//!   voter's weight. The full live balance is then transferred into this
+//!   contract as escrow and recorded per `(proposal_id, voter)`; that
+//!   recorded amount is the vote weight and does not change afterwards.
+//! * Because escrow happens at `vote`, a voter cannot increase their
+//!   weight on a proposal they already voted on by acquiring more tokens:
+//!   `vote` rejects a second vote with `AlreadyVoted`, and the escrowed
+//!   tokens cannot be re-voted through another address. Newly acquired
+//!   tokens can still be voted on *other* active proposals.
+//! * `withdraw_vote_tokens` returns exactly the recorded escrowed amount
+//!   once the voting period has ended; it does not re-read the balance.
 
 #[cfg(test)]
 mod test;
@@ -226,6 +247,9 @@ impl GovernanceContract {
     /// Creates a new governance proposal.
     ///
     /// The proposer must hold at least `proposal_threshold` tokens.
+    /// The balance is read live from the token contract at this moment;
+    /// no tokens are escrowed and no balance snapshot is taken for voting
+    /// (see the crate-level "Voting power" section, issue #1085).
     /// `calldata` must contain the XDR encoding of the target's `Vec<Val>` arguments,
     /// or be empty for a target function with no arguments.
     pub fn create_proposal(
@@ -382,6 +406,10 @@ impl GovernanceContract {
     }
 
     /// Returns escrowed voting tokens after the proposal's voting period ends.
+    ///
+    /// The amount returned is the balance recorded when `vote` escrowed the
+    /// voter's tokens for this proposal — it is not re-read live from the
+    /// token contract (see the crate-level "Voting power" section, #1085).
     pub fn withdraw_vote_tokens(
         env: Env,
         voter: Address,
