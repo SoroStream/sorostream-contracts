@@ -378,6 +378,48 @@ mod test {
         }
     }
 
+    /// Mock implementation that records every migration forwarded to it, so a
+    /// test can confirm exactly which version strings reached the
+    /// implementation (and that rejected calls never did).
+    #[contract]
+    struct RecordingMigrationContract;
+
+    #[contractimpl]
+    impl RecordingMigrationContract {
+        pub fn migrate(env: Env, from: String, to: String) -> Result<(), MockMigrationError> {
+            let count: u32 = env
+                .storage()
+                .instance()
+                .get(&Symbol::new(&env, "mig_count"))
+                .unwrap_or(0);
+            env.storage()
+                .instance()
+                .set(&Symbol::new(&env, "mig_count"), &(count + 1));
+            env.storage()
+                .instance()
+                .set(&Symbol::new(&env, "mig_from"), &from);
+            env.storage()
+                .instance()
+                .set(&Symbol::new(&env, "mig_to"), &to);
+            Ok(())
+        }
+
+        pub fn migration_count(env: Env) -> u32 {
+            env.storage()
+                .instance()
+                .get(&Symbol::new(&env, "mig_count"))
+                .unwrap_or(0)
+        }
+
+        pub fn last_from(env: Env) -> Option<String> {
+            env.storage().instance().get(&Symbol::new(&env, "mig_from"))
+        }
+
+        pub fn last_to(env: Env) -> Option<String> {
+            env.storage().instance().get(&Symbol::new(&env, "mig_to"))
+        }
+    }
+
     fn setup() -> (Env, Address, Address, BytesN<32>) {
         let env = Env::default();
         env.mock_all_auths();
@@ -814,5 +856,42 @@ mod test {
         assert!(result.is_err(),
             "second migrate must fail because the implementation's idempotency \
              flag is set; the proxy has no guard of its own");
+    }
+
+    /// Issue #1099: the version-equality check in `migrate` is an exact
+    /// string comparison. Near-miss version strings that differ only by
+    /// trailing whitespace or by casing are treated as distinct versions
+    /// and forwarded verbatim to the implementation; they are neither
+    /// normalised into equality (which would reject the migration) nor
+    /// rewritten before forwarding. Only byte-identical strings are
+    /// rejected, complementing the exact-equality test above.
+    #[test]
+    fn test_migrate_near_miss_version_strings_are_distinct() {
+        let (env, contract_id, admin, impl_hash) = setup();
+        let impl_id = env.register(RecordingMigrationContract, ());
+        let impl_client = RecordingMigrationContractClient::new(&env, &impl_id);
+        let c = ProxyContractClient::new(&env, &contract_id);
+        c.initialize(&admin, &impl_hash, &0u32);
+
+        // Trailing whitespace: "1.0.0" vs "1.0.0 " are distinct.
+        let from = String::from_str(&env, "1.0.0");
+        let to_whitespace = String::from_str(&env, "1.0.0 ");
+        c.migrate(&impl_id, &from, &to_whitespace);
+        assert_eq!(impl_client.migration_count(), 1);
+        assert_eq!(impl_client.last_from(), Some(from.clone()));
+        assert_eq!(impl_client.last_to(), Some(to_whitespace));
+
+        // Casing: "V1.0.0" vs "v1.0.0" are distinct.
+        let from_upper = String::from_str(&env, "V1.0.0");
+        let to_lower = String::from_str(&env, "v1.0.0");
+        c.migrate(&impl_id, &from_upper, &to_lower);
+        assert_eq!(impl_client.migration_count(), 2);
+        assert_eq!(impl_client.last_from(), Some(from_upper));
+        assert_eq!(impl_client.last_to(), Some(to_lower.clone()));
+
+        // Byte-identical strings are still rejected and never forwarded.
+        let result = c.try_migrate(&impl_id, &to_lower, &to_lower);
+        assert_eq!(result, Err(Ok(ProxyError::MigrationFailed)));
+        assert_eq!(impl_client.migration_count(), 2);
     }
 }

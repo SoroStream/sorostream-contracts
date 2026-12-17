@@ -1030,4 +1030,43 @@ mod test {
         assert_eq!(c.get_balance(&t.token_id), 0);
         assert_eq!(token.balance(&t.treasury_id), 0);
     }
+
+    /// Issue #1098: distributing with the treasury contract's own address as
+    /// `destination` must not corrupt the recorded balance. The treasury
+    /// share self-transfers (the tokens stay in the contract), but
+    /// `get_balance` is cleared exactly once and the self-transfer does not
+    /// re-credit it, so the amount is never double-counted.
+    #[test]
+    fn test_distribute_to_treasury_own_address_does_not_double_count() {
+        let t = setup();
+        let c = TreasuryContractClient::new(&t.env, &t.treasury_id);
+        let token = TokenClient::new(&t.env, &t.token_id);
+        c.initialize(&t.admin);
+        c.set_treasury_split(&6_000u32);
+        let lp_pool = Address::generate(&t.env);
+        c.set_lp_pool(&lp_pool);
+
+        StellarAssetClient::new(&t.env, &t.token_id).mint(&t.treasury_id, &10_000);
+        c.deposit(&t.token_id, &10_000);
+        assert_eq!(c.get_balance(&t.token_id), 10_000);
+        assert_eq!(token.balance(&t.treasury_id), 10_000);
+
+        // Destination is the treasury contract itself: the 60% treasury
+        // share is a circular self-transfer, the 40% LP share leaves.
+        let (treasury_amount, lp_amount) = c.distribute(&t.token_id, &t.treasury_id);
+        assert_eq!((treasury_amount, lp_amount), (6_000, 4_000));
+
+        // The recorded balance was cleared exactly once; the self-transfer
+        // did not re-credit it.
+        assert_eq!(c.get_balance(&t.token_id), 0);
+        // Actual holdings: only the treasury share remains in the contract.
+        assert_eq!(token.balance(&t.treasury_id), 6_000);
+        assert_eq!(token.balance(&lp_pool), 4_000);
+
+        // A second distribution is a no-op, proving the self-transfer did
+        // not recreate a recorded balance that could be distributed again.
+        assert_eq!(c.distribute(&t.token_id, &t.treasury_id), (0, 0));
+        assert_eq!(c.get_balance(&t.token_id), 0);
+        assert_eq!(token.balance(&t.treasury_id), 6_000);
+    }
 }
