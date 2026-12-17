@@ -815,4 +815,30 @@ mod test {
             "second migrate must fail because the implementation's idempotency \
              flag is set; the proxy has no guard of its own");
     }
+
+    /// Two consecutive `upgrade()` calls with different hashes and no
+    /// `migrate()` in between: `get_impl_hash` must reflect only the second,
+    /// most recent hash. Passing the current version as
+    /// `new_storage_version` (the layout did not change, so no migration is
+    /// needed) leaves `storage_version` untouched across both upgrades.
+    #[test]
+    fn test_double_upgrade_without_migrate_leaves_second_hash() {
+        let (env, contract_id, admin, impl_hash) = setup();
+        let c = ProxyContractClient::new(&env, &contract_id);
+        c.initialize(&admin, &impl_hash, &1u32);
+
+        let first_hash = BytesN::from_array(&env, &[2u8; 32]);
+        c.upgrade(&first_hash, &1u32, &1u32);
+        assert_eq!(c.get_impl_hash(), first_hash);
+        assert_eq!(c.get_storage_version(), 1u32);
+
+        // Second upgrade, still no migrate() in between.
+        let second_hash = BytesN::from_array(&env, &[3u8; 32]);
+        c.upgrade(&second_hash, &1u32, &1u32);
+
+        assert_eq!(c.get_impl_hash(), second_hash);
+        assert_ne!(c.get_impl_hash(), first_hash);
+        assert_eq!(c.get_storage_version(), 1u32);
+        assert_eq!(c.get_impl_storage_info(), (second_hash, 1u32));
+    }
 }
