@@ -562,3 +562,30 @@ fn approve_reports_failed_external_call_and_retry_can_then_succeed() {
 }
 
 
+
+#[test]
+fn test_initialize_rejects_duplicate_owner_address() {
+    // Issue #1104: a duplicated owner would double-count one real owner
+    // in owner_count/threshold bookkeeping, so initialize() must reject
+    // the list outright instead of silently accepting it.
+    let env = env_with_auth();
+    let id = env.register(MultiSigContract, ());
+    let c = MultiSigContractClient::new(&env, &id);
+
+    let owner = Address::generate(&env);
+    let other = Address::generate(&env);
+    let owners = Vec::from_array(&env, [owner.clone(), other.clone(), owner.clone()]);
+
+    let result = c.try_initialize(&owners, &2u32);
+    assert_eq!(result, Err(Ok(MultiSigError::DuplicateOwner)));
+
+    // Nothing was recorded: the failed call leaves the contract
+    // uninitialized rather than partially populated.
+    assert_eq!(c.owner_count(), 0);
+    assert_eq!(c.get_owners().len(), 0);
+
+    // And a corrected, duplicate-free list initializes normally.
+    let owners = Vec::from_array(&env, [owner, other]);
+    c.initialize(&owners, &2u32);
+    assert_eq!(c.owner_count(), 2);
+}
