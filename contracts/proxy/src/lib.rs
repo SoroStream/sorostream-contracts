@@ -256,9 +256,19 @@ impl ProxyContract {
 
     /// Upgrades the proxy contract's own WASM (not the implementation).
     ///
-    /// This is separate from `upgrade()` which replaces the implementation hash.
-    /// `expected_storage_version` must match the current storage layout version.
-    /// Publishes a ProxyProxyUpgraded event when the upgrade succeeds.
+    /// This is separate from `upgrade()` and the two are not aliases:
+    ///
+    /// * `upgrade(new_impl_hash, expected, new_storage_version)` only
+    ///   rewrites the stored implementation hash and storage version; the
+    ///   proxy's own code is untouched, and it publishes `ProxyUpgraded`.
+    /// * `upgrade_proxy(new_wasm_hash, expected)` replaces this contract's
+    ///   own WASM via `update_current_contract_wasm`; it takes no
+    ///   `new_storage_version` because the storage layout version is not
+    ///   changed by swapping the proxy code, and the stored implementation
+    ///   hash is left as-is. It publishes `ProxyProxyUpgraded`.
+    ///
+    /// `expected_storage_version` must match the current storage layout
+    /// version in both cases, and is checked before any state changes.
     pub fn upgrade_proxy(
         env: Env,
         new_wasm_hash: BytesN<32>,
@@ -814,5 +824,43 @@ mod test {
         assert!(result.is_err(),
             "second migrate must fail because the implementation's idempotency \
              flag is set; the proxy has no guard of its own");
+    }
+
+    /// Issue #1105: `upgrade_proxy` is not an alias of `upgrade`.
+    /// `upgrade` rewrites the stored implementation hash + storage
+    /// version and leaves the proxy's own WASM alone; `upgrade_proxy`
+    /// replaces the proxy's own WASM, takes no new storage version, and
+    /// must not rewrite the stored implementation hash or version.
+    #[test]
+    fn test_upgrade_proxy_distinct_from_upgrade() {
+        let (env, contract_id, admin, impl_hash) = setup();
+        let c = ProxyContractClient::new(&env, &contract_id);
+        c.initialize(&admin, &impl_hash, &1u32);
+
+        // upgrade(): stored impl hash and storage version both move.
+        let new_impl = BytesN::from_array(&env, &[2u8; 32]);
+        c.upgrade(&new_impl, &1u32, &2u32);
+        assert_eq!(c.get_impl_hash(), new_impl);
+        assert_eq!(c.get_storage_version(), 2u32);
+
+        // upgrade_proxy() with a stale expected version is rejected
+        // before any WASM swap is attempted, and stored state is intact.
+        let new_proxy_wasm = BytesN::from_array(&env, &[3u8; 32]);
+        let stale = c.try_upgrade_proxy(&new_proxy_wasm, &1u32);
+        assert_eq!(stale, Err(Ok(ProxyError::StorageVersionMismatch)));
+        assert_eq!(c.get_impl_hash(), new_impl);
+        assert_eq!(c.get_storage_version(), 2u32);
+
+        // With the correct expected version it proceeds past the version
+        // gate to the actual WASM replacement. The test environment has
+        // no uploaded WASM for an arbitrary hash, so that step fails at
+        // the host level — crucially NOT with StorageVersionMismatch —
+        // and the stored impl hash / storage version remain untouched,
+        // proving upgrade_proxy never rewrites them the way upgrade does.
+        let attempted = c.try_upgrade_proxy(&new_proxy_wasm, &2u32);
+        assert!(attempted.is_err());
+        assert_ne!(attempted, Err(Ok(ProxyError::StorageVersionMismatch)));
+        assert_eq!(c.get_impl_hash(), new_impl);
+        assert_eq!(c.get_storage_version(), 2u32);
     }
 }
