@@ -1,11 +1,11 @@
 #![cfg(test)]
 
 use super::*;
-use std::vec;
 use soroban_sdk::{
     testutils::{Address as _, Events, Ledger, MockAuth, MockAuthInvoke},
     Address, BytesN, Env, IntoVal, String, TryFromVal,
 };
+use std::vec;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -29,10 +29,13 @@ fn has_event(env: &Env, name: &str) -> bool {
     let events = env.events().all();
     (0..events.len()).any(|index| {
         let (_, topics, _) = events.get(index).unwrap();
-        topics.get(0).map(|topic| {
-            let actual = Symbol::try_from_val(env, &topic).unwrap();
-            actual == Symbol::new(env, name)
-        }).unwrap_or(false)
+        topics
+            .get(0)
+            .map(|topic| {
+                let actual = Symbol::try_from_val(env, &topic).unwrap();
+                actual == Symbol::new(env, name)
+            })
+            .unwrap_or(false)
     })
 }
 
@@ -220,12 +223,7 @@ fn test_deploy_rejects_caller_matching_child_contract_address() {
     // address. The child address is NOT the stored admin, so the call must be
     // rejected even though the caller's address matches a previously-deployed
     // child contract (the admin check is strictly identity-based).
-    let result = c.try_deploy_stream_contract(
-        &child_addr,
-        &wasm_hash,
-        &fake_salt(&env, 2),
-        &None,
-    );
+    let result = c.try_deploy_stream_contract(&child_addr, &wasm_hash, &fake_salt(&env, 2), &None);
     assert!(result.is_err());
     match result {
         Err(Ok(e)) => assert_eq!(e, FactoryError::Unauthorized),
@@ -264,8 +262,8 @@ fn test_deploy_records_metadata_and_registry() {
     c.initialize(&admin);
 
     let wasm_hash = upload_child_wasm(&env);
-    let child_addr = c
-        .deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 1), &None::<String>);
+    let child_addr =
+        c.deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 1), &None::<String>);
     assert!(has_event(&env, "StreamContractDeployed"));
     // Registry has one entry.
     let contracts = c.get_deployed_contracts(&0, &20);
@@ -294,7 +292,8 @@ fn test_deployment_deployer_metadata_survives_admin_transfer() {
     c.initialize(&original_admin);
 
     let wasm_hash = upload_child_wasm(&env);
-    let first_child = c.deploy_stream_contract(&original_admin, &wasm_hash, &fake_salt(&env, 41), &None);
+    let first_child =
+        c.deploy_stream_contract(&original_admin, &wasm_hash, &fake_salt(&env, 41), &None);
 
     c.propose_admin(&new_admin);
     c.accept_admin(&new_admin);
@@ -302,7 +301,8 @@ fn test_deployment_deployer_metadata_survives_admin_transfer() {
     let first_info = c.get_deployment_info(&first_child).unwrap();
     assert_eq!(first_info.deployer, original_admin);
 
-    let second_child = c.deploy_stream_contract(&new_admin, &wasm_hash, &fake_salt(&env, 42), &None);
+    let second_child =
+        c.deploy_stream_contract(&new_admin, &wasm_hash, &fake_salt(&env, 42), &None);
     let second_info = c.get_deployment_info(&second_child).unwrap();
     assert_eq!(second_info.deployer, new_admin);
 }
@@ -319,10 +319,8 @@ fn test_different_salts_give_different_addresses() {
 
     let wasm_hash = upload_child_wasm(&env);
 
-    let addr1 = c
-        .deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 1), &None::<String>);
-    let addr2 = c
-        .deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 2), &None::<String>);
+    let addr1 = c.deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 1), &None::<String>);
+    let addr2 = c.deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 2), &None::<String>);
 
     // Different salts must produce different child addresses.
     assert_ne!(addr1, addr2);
@@ -340,12 +338,9 @@ fn test_deploy_multiple_contracts_all_listed_in_order() {
 
     let wasm_hash = upload_child_wasm(&env);
 
-    let addr1 = c
-        .deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 10), &None::<String>);
-    let addr2 = c
-        .deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 20), &None::<String>);
-    let addr3 = c
-        .deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 30), &None::<String>);
+    let addr1 = c.deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 10), &None::<String>);
+    let addr2 = c.deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 20), &None::<String>);
+    let addr3 = c.deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 30), &None::<String>);
 
     let contracts = c.get_deployed_contracts(&0, &20);
     assert_eq!(contracts.len(), 3);
@@ -369,8 +364,12 @@ fn test_deploy_stores_label_and_info_roundtrips() {
 
     let wasm_hash = upload_child_wasm(&env);
     let label = String::from_str(&env, "production-mainnet-v2");
-    let child_addr = c
-        .deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 5), &Some(label.clone()));
+    let child_addr = c.deploy_stream_contract(
+        &admin,
+        &wasm_hash,
+        &fake_salt(&env, 5),
+        &Some(label.clone()),
+    );
 
     let info = c.get_deployment_info(&child_addr).unwrap();
     assert_eq!(info.label, Some(label));
@@ -393,7 +392,10 @@ fn test_deprecate_deployment_updates_info_and_active_listing() {
     assert_eq!(c.get_active_deployed_contracts(&0, &20).len(), 2);
     c.deprecate_deployment(&admin, &first);
 
-    assert_eq!(c.get_deployment_info(&first).unwrap().status, DeploymentStatus::Deprecated);
+    assert_eq!(
+        c.get_deployment_info(&first).unwrap().status,
+        DeploymentStatus::Deprecated
+    );
     assert_eq!(c.get_deployed_contracts(&0, &20).len(), 2);
     let active = c.get_active_deployed_contracts(&0, &20);
     assert_eq!(active.len(), 1);
@@ -469,10 +471,10 @@ fn test_get_deployed_contracts_with_start_beyond_count_no_panic_various_limits()
 
     // Test several start values beyond count.
     let test_cases = vec![
-        (100, 10),  // start >> count, limit normal
-        (5, 1),     // start == count, limit=1
-        (6, 100),   // start > count, limit large
-        (1000, 0),  // start >> count, limit=0
+        (100, 10), // start >> count, limit normal
+        (5, 1),    // start == count, limit=1
+        (6, 100),  // start > count, limit large
+        (1000, 0), // start >> count, limit=0
     ];
 
     for (start, limit) in test_cases {
@@ -498,18 +500,27 @@ fn test_undeprecate_deployment_reverts_deprecated_to_active() {
     let contract = c.deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 1), &None);
 
     // Verify contract is active initially.
-    assert_eq!(c.get_deployment_info(&contract).unwrap().status, DeploymentStatus::Active);
+    assert_eq!(
+        c.get_deployment_info(&contract).unwrap().status,
+        DeploymentStatus::Active
+    );
 
     // Deprecate the contract.
     c.deprecate_deployment(&admin, &contract);
-    assert_eq!(c.get_deployment_info(&contract).unwrap().status, DeploymentStatus::Deprecated);
+    assert_eq!(
+        c.get_deployment_info(&contract).unwrap().status,
+        DeploymentStatus::Deprecated
+    );
 
     // Verify it's excluded from active listings.
     assert_eq!(c.get_active_deployed_contracts(&0, &20).len(), 0);
 
     // Undeprecate the contract.
     c.undeprecate_deployment(&admin, &contract);
-    assert_eq!(c.get_deployment_info(&contract).unwrap().status, DeploymentStatus::Active);
+    assert_eq!(
+        c.get_deployment_info(&contract).unwrap().status,
+        DeploymentStatus::Active
+    );
 
     // Verify it's restored to active listings.
     let active = c.get_active_deployed_contracts(&0, &20);
@@ -578,9 +589,7 @@ fn test_get_active_deployed_contracts_missing_info_treated_as_active() {
     // Manually remove the info for the second contract to simulate a contract_index_key
     // entry with no matching DeploymentInfo (edge case that might occur from storage
     // inconsistency or legacy migrations).
-    env.storage()
-        .persistent()
-        .remove(&info_key(&env, &second));
+    env.storage().persistent().remove(&info_key(&env, &second));
 
     // get_active_deployed_contracts should treat the second contract as active
     // (via the .unwrap_or(true) fallback) even though its info is missing.
@@ -591,4 +600,72 @@ fn test_get_active_deployed_contracts_missing_info_treated_as_active() {
 
     // Verify the info is indeed missing.
     assert!(c.get_deployment_info(&second).is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Tests — Task 4: deprecate + undeprecate in get_active_deployed_contracts
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_deprecate_undeprecate_visibility_in_get_active_deployed_contracts() {
+    // Verifies that get_active_deployed_contracts reflects deprecation and
+    // undeprecation immediately with no stale intermediate state.
+    //
+    // Steps:
+    //   1. Deploy three contracts with distinct salts.
+    //   2. Deprecate the second contract and confirm it is excluded.
+    //   3. Undeprecate the second contract.
+    //   4. Query the full paginated range and assert all three are present in
+    //      deployment order — no caching bug or ordering issue.
+    let env = Env::default();
+    env.mock_all_auths();
+    let factory_id = env.register(StreamFactory, ());
+    let c = StreamFactoryClient::new(&env, &factory_id);
+    let admin = Address::generate(&env);
+    c.initialize(&admin);
+
+    let wasm_hash = upload_child_wasm(&env);
+    let first = c.deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 71), &None);
+    let second = c.deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 72), &None);
+    let third = c.deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 73), &None);
+
+    // All three are active immediately after deployment.
+    let all_active = c.get_active_deployed_contracts(&0, &20);
+    assert_eq!(all_active.len(), 3);
+    assert_eq!(all_active.get(0).unwrap(), first);
+    assert_eq!(all_active.get(1).unwrap(), second);
+    assert_eq!(all_active.get(2).unwrap(), third);
+
+    // Deprecate the second contract.
+    c.deprecate_deployment(&admin, &second);
+    assert_eq!(
+        c.get_deployment_info(&second).unwrap().status,
+        DeploymentStatus::Deprecated
+    );
+
+    // Active list must exclude the deprecated contract.
+    let after_deprecate = c.get_active_deployed_contracts(&0, &20);
+    assert_eq!(after_deprecate.len(), 2);
+    assert_eq!(after_deprecate.get(0).unwrap(), first);
+    assert_eq!(after_deprecate.get(1).unwrap(), third);
+
+    // Undeprecate the second contract.
+    c.undeprecate_deployment(&admin, &second);
+    assert_eq!(
+        c.get_deployment_info(&second).unwrap().status,
+        DeploymentStatus::Active
+    );
+
+    // After undeprecation the full paginated range must include all three in
+    // deployment order, confirming there is no stale cached state.
+    let after_undeprecate = c.get_active_deployed_contracts(&0, &20);
+    assert_eq!(after_undeprecate.len(), 3);
+    assert_eq!(after_undeprecate.get(0).unwrap(), first);
+    assert_eq!(after_undeprecate.get(1).unwrap(), second);
+    assert_eq!(after_undeprecate.get(2).unwrap(), third);
+
+    // Spot-check that get_deployed_contracts (which lists all, active or not)
+    // was never affected — it always returns all three in order.
+    let all_deployed = c.get_deployed_contracts(&0, &20);
+    assert_eq!(all_deployed.len(), 3);
 }

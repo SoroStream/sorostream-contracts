@@ -298,7 +298,8 @@ fn test_queue_quorum_boundary_evenly_split() {
     // Advance past the voting period, then try to queue: the call succeeds
     // (Ok), but the proposal resolves to Defeated, not Queued, because
     // votes_for (2) == votes_against (2), tie not strictly >.
-    env.ledger().set_timestamp(env.ledger().timestamp() + 1_000_000);
+    env.ledger()
+        .set_timestamp(env.ledger().timestamp() + 1_000_000);
     let result = c.try_queue(&prop_id);
     assert_eq!(result, Ok(Ok(())));
     let proposal = c.get_proposal(&prop_id);
@@ -328,10 +329,8 @@ fn test_execute_failed_proposal_can_be_retried_successfully() {
     // exists, so it fails. The admin then creates the pending transfer and the
     // same proposal succeeds on its second execution.
     let new_guardian = Address::generate(&env);
-    let calldata: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::Vec::from_array(
-        &env,
-        [new_guardian.clone().into_val(&env)],
-    );
+    let calldata: soroban_sdk::Vec<soroban_sdk::Val> =
+        soroban_sdk::Vec::from_array(&env, [new_guardian.clone().into_val(&env)]);
     let prop_id = c.create_proposal(
         &admin,
         &id,
@@ -428,8 +427,7 @@ fn test_withdraw_vote_tokens_twice_fails_with_no_vote_to_withdraw() {
 }
 
 #[test]
-fn test_veto_by_proposer_who_is_not_guardian_is_rejected(
-) {
+fn test_veto_by_proposer_who_is_not_guardian_is_rejected() {
     // Issue #919: `veto()` rejects any caller who is not the guardian with
     // `GovernanceError::NotGuardian`. Being the proposer grants no special
     // veto rights — this test pins that invariant by having the proposer
@@ -468,7 +466,8 @@ fn test_veto_by_proposer_who_is_not_guardian_is_rejected(
     // non-terminal proposal to act on. Mint to the proposer again (balance
     // was escrowed during their own vote, if any) and cast one vote_for.
     c.vote(&proposer, &prop_id, &true);
-    env.ledger().set_timestamp(env.ledger().timestamp() + 1_000_000);
+    env.ledger()
+        .set_timestamp(env.ledger().timestamp() + 1_000_000);
     c.queue(&prop_id);
     let queued = c.get_proposal(&prop_id);
     assert_eq!(queued.status, ProposalStatus::Queued);
@@ -489,6 +488,201 @@ fn test_veto_by_proposer_who_is_not_guardian_is_rejected(
     c.veto(&guardian, &prop_id);
     let vetoed = c.get_proposal(&prop_id);
     assert_eq!(vetoed.status, ProposalStatus::Vetoed);
+}
+
+#[test]
+fn test_execute_respects_snapshotted_timelock_period() {
+    // Issue #973: create_proposal snapshots timelock_period onto the proposal
+    // at creation time. execute() uses proposal.eta (set by queue() as
+    // now + proposal.timelock_period), so shortening the global timelock
+    // after creation must not allow early execution.
+    //
+    // Scenario:
+    //   1. Initialize with a long timelock (4 days).
+    //   2. Create a proposal — it snapshots timelock = 4 days.
+    //   3. Shorten the global timelock to the minimum (48 h).
+    //   4. Vote and queue the proposal — eta = queue_time + 4 days.
+    //   5. Advance past 48 h but before 4 days → execute must fail.
+    //   6. Advance past 4 days → execute must succeed.
+    let env = env_with_auth();
+    let id = env.register(GovernanceContract, ());
+    let c = GovernanceContractClient::new(&env, &id);
+
+    let admin = Address::generate(&env);
+    let guardian = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+
+    // 4 days expressed in seconds.
+    let long_timelock: u64 = 4 * 24 * 60 * 60;
+    // MIN_TIMELOCK_PERIOD = 48 h = 172 800 s.
+    let short_timelock: u64 = 48 * 60 * 60;
+
+    c.initialize(
+        &admin,
+        &guardian,
+        &token,
+        &0u64,
+        &0u64,
+        &0u64,
+        &long_timelock,
+    );
+
+    env.ledger().set_timestamp(1_000);
+
+    // Build a proposal targeting `initialize` on a fresh governance contract
+    // instance. `initialize` on a new (un-initialized) contract always
+    // succeeds and returns `Ok(())`, which try_invoke_contract::<(), _>
+    // decodes as Ok(Ok(())), so execute() sets status = Executed cleanly.
+    let target_id = env.register(GovernanceContract, ());
+    let target_client = GovernanceContractClient::new(&env, &target_id);
+    // The target contract must NOT be initialized before the proposal executes;
+    // keep this reference only to show the contract is freshly registered.
+    let _ = target_client;
+
+    let new_admin_for_target = Address::generate(&env);
+    let new_guardian_for_target = Address::generate(&env);
+    let token_for_target = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+    let function = soroban_sdk::Symbol::new(&env, "initialize");
+    let calldata: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::Vec::from_array(
+        &env,
+        [
+            new_admin_for_target.into_val(&env),
+            new_guardian_for_target.into_val(&env),
+            token_for_target.into_val(&env),
+            0u64.into_val(&env),
+            0u64.into_val(&env),
+            0u64.into_val(&env),
+            0u64.into_val(&env),
+        ],
+    );
+
+    let prop_id = c.create_proposal(&admin, &target_id, &function, &calldata);
+    let created = c.get_proposal(&prop_id);
+    assert_eq!(created.timelock_period, long_timelock);
+
+    // Shorten the global timelock to 48 h (the minimum allowed).
+    c.set_timelock_period(&short_timelock);
+
+    // Cast a vote and queue the proposal.
+    let voter = Address::generate(&env);
+    let stellar_asset = soroban_sdk::token::StellarAssetClient::new(&env, &token);
+    stellar_asset.mint(&voter, &1);
+    c.vote(&voter, &prop_id, &true);
+
+    let vote_end = c.get_proposal(&prop_id).vote_end;
+    env.ledger().set_timestamp(vote_end + 1);
+    c.queue(&prop_id);
+
+    let queued = c.get_proposal(&prop_id);
+    assert_eq!(queued.status, ProposalStatus::Queued);
+    // eta must reflect the snapshotted long timelock, not the new short one.
+    assert_eq!(queued.eta, vote_end + 1 + long_timelock);
+
+    // Advance past the new short global timelock, but still before the
+    // proposal's snapshotted eta.
+    let after_short = vote_end + 1 + short_timelock + 1;
+    env.ledger().set_timestamp(after_short);
+    assert!(
+        after_short < queued.eta,
+        "test setup: after_short must be before eta"
+    );
+    let early = c.try_execute(&prop_id);
+    assert_eq!(
+        early,
+        Err(Ok(GovernanceError::TimelockNotExpired)),
+        "execute() must respect the proposal's snapshotted timelock, not the shortened global one"
+    );
+
+    // Advance past the proposal's own eta and confirm execution succeeds.
+    env.ledger().set_timestamp(queued.eta);
+    c.execute(&prop_id);
+    assert_eq!(c.get_proposal(&prop_id).status, ProposalStatus::Executed);
+}
+
+#[test]
+fn test_cancel_proposal_then_withdraw_vote_tokens_regression_889() {
+    // Regression for issue #889: vote_end gating inconsistency between
+    // cancel_proposal and withdraw_vote_tokens.
+    //
+    // cancel_proposal blocks cancellation once now > vote_end (VotingNotActive),
+    // but withdraw_vote_tokens gates on `status == Active && now <= vote_end`.
+    // After cancel_proposal sets status = Cancelled, the status check in
+    // withdraw_vote_tokens evaluates to false regardless of the timestamp,
+    // so the voter can recover escrowed tokens immediately — before vote_end —
+    // without waiting for the voting window to close.
+    //
+    // This test pins that observable behavior: the voter's withdrawal succeeds
+    // in the same timestamp context as the cancellation, before vote_end.
+    let env = env_with_auth();
+    let id = env.register(GovernanceContract, ());
+    let c = GovernanceContractClient::new(&env, &id);
+
+    let admin = Address::generate(&env);
+    let guardian = Address::generate(&env);
+    let proposer = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+
+    c.initialize(&admin, &guardian, &token, &0u64, &0u64, &0u64, &0u64);
+    env.ledger().set_timestamp(1_000);
+
+    // Fund the proposer (threshold = 0, so any balance works; keep it minimal).
+    let stellar_asset = soroban_sdk::token::StellarAssetClient::new(&env, &token);
+    stellar_asset.mint(&proposer, &1);
+
+    let target = Address::generate(&env);
+    let function = soroban_sdk::Symbol::new(&env, "dummy");
+    let calldata: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::Vec::new(&env);
+    let prop_id = c.create_proposal(&proposer, &target, &function, &calldata);
+
+    // A voter casts a vote while the proposal is still Active.
+    let voter = Address::generate(&env);
+    let token_client = soroban_sdk::token::Client::new(&env, &token);
+    stellar_asset.mint(&voter, &50);
+    c.vote(&voter, &prop_id, &true);
+    assert_eq!(
+        token_client.balance(&voter),
+        0,
+        "tokens escrowed after voting"
+    );
+    assert_eq!(token_client.balance(&id), 50); // voter's escrowed tokens only; proposer did not vote
+
+    // Confirm we are still before vote_end.
+    let proposal = c.get_proposal(&prop_id);
+    assert!(
+        env.ledger().timestamp() < proposal.vote_end,
+        "cancellation must happen before vote_end"
+    );
+
+    // Proposer cancels the proposal while voting is still open.
+    c.cancel_proposal(&proposer, &prop_id);
+    assert_eq!(c.get_proposal(&prop_id).status, ProposalStatus::Cancelled);
+
+    // The voter withdraws their escrowed tokens. At this point we are still
+    // before vote_end, but status is Cancelled (not Active), so
+    // withdraw_vote_tokens' gate (`status == Active && now <= vote_end`)
+    // evaluates to false and the withdrawal is allowed immediately.
+    // Issue #889: this asymmetry means the voter does not need to wait for
+    // vote_end when the proposer cancels early — which is the observed
+    // behavior this test documents.
+    let result = c.try_withdraw_vote_tokens(&voter, &prop_id);
+    assert_eq!(
+        result,
+        Ok(Ok(())),
+        "voter must be able to withdraw immediately after cancel_proposal, before vote_end (#889)"
+    );
+    assert_eq!(
+        token_client.balance(&voter),
+        50,
+        "escrowed tokens returned to voter"
+    );
 }
 
 #[test]
@@ -536,7 +730,8 @@ fn test_queue_with_zero_quorum_snapshot_passes_on_any_positive_margin() {
     stellar_asset.mint(&voter, &1);
     c.vote(&voter, &prop_id, &true);
 
-    env.ledger().set_timestamp(env.ledger().timestamp() + 1_000_000);
+    env.ledger()
+        .set_timestamp(env.ledger().timestamp() + 1_000_000);
     let result = c.try_queue(&prop_id);
     assert_eq!(result, Ok(Ok(())));
     let queued = c.get_proposal(&prop_id);
@@ -553,7 +748,8 @@ fn test_queue_with_zero_quorum_snapshot_passes_on_any_positive_margin() {
     let zero_created = c.get_proposal(&zero_votes_id);
     assert_eq!(zero_created.quorum, 0);
 
-    env.ledger().set_timestamp(env.ledger().timestamp() + 1_000_000);
+    env.ledger()
+        .set_timestamp(env.ledger().timestamp() + 1_000_000);
     let result = c.try_queue(&zero_votes_id);
     assert_eq!(result, Ok(Ok(())));
     let zero_queued = c.get_proposal(&zero_votes_id);
