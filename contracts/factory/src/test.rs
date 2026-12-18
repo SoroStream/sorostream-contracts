@@ -592,3 +592,248 @@ fn test_get_active_deployed_contracts_missing_info_treated_as_active() {
     // Verify the info is indeed missing.
     assert!(c.get_deployment_info(&second).is_none());
 }
+
+// ---------------------------------------------------------------------------
+// #1057: only the most recently proposed admin can accept
+// ---------------------------------------------------------------------------
+
+fn setup_factory(env: &Env) -> (StreamFactoryClient<'_>, Address, Address) {
+    let factory_id = env.register(StreamFactory, ());
+    let c = StreamFactoryClient::new(env, &factory_id);
+    let admin = Address::generate(env);
+    c.initialize(&admin);
+    (c, factory_id, admin)
+}
+
+fn pending_admin(env: &Env, factory_id: &Address) -> Option<Address> {
+    env.as_contract(factory_id, || {
+        env.storage()
+            .instance()
+            .get(&Symbol::new(env, PENDING_ADMIN_KEY))
+    })
+}
+
+#[test]
+fn test_accept_admin_by_superseded_candidate_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (c, factory_id, admin) = setup_factory(&env);
+    let first = Address::generate(&env);
+    let second = Address::generate(&env);
+
+    c.propose_admin(&first);
+    c.propose_admin(&second);
+    assert_eq!(pending_admin(&env, &factory_id), Some(second.clone()));
+
+    // The earlier candidate can no longer accept, and its attempt changes nothing.
+    assert_eq!(c.try_accept_admin(&first), Err(Ok(FactoryError::Unauthorized)));
+    assert_eq!(c.get_admin(), Some(admin));
+    assert_eq!(pending_admin(&env, &factory_id), Some(second.clone()));
+
+    c.accept_admin(&second);
+    assert_eq!(c.get_admin(), Some(second));
+    assert_eq!(pending_admin(&env, &factory_id), None);
+
+    // With no pending proposal left, the superseded candidate still cannot accept.
+    assert_eq!(c.try_accept_admin(&first), Err(Ok(FactoryError::NotInitialized)));
+}
+
+#[test]
+fn test_reproposing_earlier_candidate_makes_it_the_only_acceptable_one() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (c, _, _) = setup_factory(&env);
+    let a = Address::generate(&env);
+    let b = Address::generate(&env);
+
+    // A, then B, then A again: the latest proposal (A) wins and B is out.
+    c.propose_admin(&a);
+    c.propose_admin(&b);
+    c.propose_admin(&a);
+    assert_eq!(c.try_accept_admin(&b), Err(Ok(FactoryError::Unauthorized)));
+    c.accept_admin(&a);
+    assert_eq!(c.get_admin(), Some(a));
+}
+
+#[test]
+fn test_accept_admin_requires_auth_of_the_accepting_address() {
+    let env = Env::default();
+    let (c, factory_id, admin) = setup_factory_with_auth(&env);
+    let first = Address::generate(&env);
+    let second = Address::generate(&env);
+    c.propose_admin(&first);
+    c.propose_admin(&second);
+
+    // The superseded candidate signs its own acceptance: auth passes, the
+    // pending check still rejects it.
+    let result = c
+        .mock_auths(&[MockAuth {
+            address: &first,
+            invoke: &MockAuthInvoke {
+                contract: &factory_id,
+                fn_name: "accept_admin",
+                args: (first.clone(),).into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .try_accept_admin(&first);
+    assert_eq!(result, Err(Ok(FactoryError::Unauthorized)));
+    assert_eq!(c.get_admin(), Some(admin));
+}
+
+fn setup_factory_with_auth(env: &Env) -> (StreamFactoryClient<'_>, Address, Address) {
+    env.mock_all_auths();
+    setup_factory(env)
+}
+
+// ---------------------------------------------------------------------------
+// #1055: deprecate -> undeprecate round-trips with no leftover metadata
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_deprecate_then_undeprecate_restores_original_info_exactly() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (c, factory_id, admin) = setup_factory(&env);
+    let wasm_hash = upload_child_wasm(&env);
+    let label = Some(String::from_str(&env, "prod-v1"));
+    let contract = c.deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 71), &label);
+    let original = c.get_deployment_info(&contract).unwrap();
+    assert_eq!(original.status, DeploymentStatus::Active);
+
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 100;
+        l.timestamp += 1_000;
+    });
+    c.deprecate_deployment(&admin, &contract);
+    assert!(has_event(&env, "DeploymentDeprecated"));
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 100;
+        l.timestamp += 1_000;
+    });
+    c.undeprecate_deployment(&admin, &contract);
+    assert!(has_event(&env, "DeploymentUndeprecated"));
+
+    // Every field, not just status, matches the pre-deprecation record:
+    // no deprecation ledger/timestamp is stamped in and none is left behind.
+    let after = c.get_deployment_info(&contract).unwrap();
+    assert_eq!(after, original);
+    assert_eq!(after.status, DeploymentStatus::Active);
+
+    // The registry is unchanged too: still one deployment, listed as active.
+    assert_eq!(c.get_deployed_contract_count(), 1);
+    assert_eq!(c.get_active_deployed_contracts(&0, &10), soroban_sdk::vec![&env, contract.clone()]);
+
+    // Only the info entry exists for this address; no extra keys were added.
+    let info: Option<DeploymentInfo> = env.as_contract(&factory_id, || {
+        env.storage().persistent().get(&info_key(&env, &contract))
+    });
+    assert_eq!(info, Some(original));
+}
+
+#[test]
+fn test_repeated_deprecate_undeprecate_cycles_are_stable() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (c, _, admin) = setup_factory(&env);
+    let wasm_hash = upload_child_wasm(&env);
+    let contract = c.deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 72), &None);
+    let other = c.deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 73), &None);
+    let original = c.get_deployment_info(&contract).unwrap();
+    let other_original = c.get_deployment_info(&other).unwrap();
+
+    for _ in 0..3 {
+        c.deprecate_deployment(&admin, &contract);
+        assert_eq!(c.get_deployment_info(&contract).unwrap().status, DeploymentStatus::Deprecated);
+        assert_eq!(c.get_active_deployed_contracts(&0, &10), soroban_sdk::vec![&env, other.clone()]);
+        c.undeprecate_deployment(&admin, &contract);
+        assert_eq!(c.get_deployment_info(&contract).unwrap(), original);
+    }
+    // The neighbouring deployment was never affected.
+    assert_eq!(c.get_deployment_info(&other).unwrap(), other_original);
+    assert_eq!(
+        c.get_active_deployed_contracts(&0, &10),
+        soroban_sdk::vec![&env, contract.clone(), other.clone()]
+    );
+}
+
+#[test]
+fn test_undeprecate_active_deployment_is_harmless_noop() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (c, _, admin) = setup_factory(&env);
+    let wasm_hash = upload_child_wasm(&env);
+    let contract = c.deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 74), &None);
+    let original = c.get_deployment_info(&contract).unwrap();
+
+    c.undeprecate_deployment(&admin, &contract);
+    assert_eq!(c.get_deployment_info(&contract).unwrap(), original);
+}
+
+// ---------------------------------------------------------------------------
+// #1054: undeprecate_deployment on addresses this factory never deployed
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_undeprecate_never_deployed_address_returns_typed_error_and_writes_nothing() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (c, _, admin) = setup_factory(&env);
+    let wasm_hash = upload_child_wasm(&env);
+    let real = c.deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 81), &None);
+    let stranger = Address::generate(&env);
+
+    assert_eq!(
+        c.try_undeprecate_deployment(&admin, &stranger),
+        Err(Ok(FactoryError::UnknownDeployment))
+    );
+    // No bogus "active" record was created, and the registry is untouched.
+    assert_eq!(c.get_deployment_info(&stranger), None);
+    assert_eq!(c.get_deployed_contract_count(), 1);
+    assert_eq!(c.get_active_deployed_contracts(&0, &10), soroban_sdk::vec![&env, real]);
+}
+
+#[test]
+fn test_undeprecate_address_deployed_by_another_factory_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (c, _, admin) = setup_factory(&env);
+    let (other_factory, _, other_admin) = setup_factory(&env);
+    let wasm_hash = upload_child_wasm(&env);
+
+    // A real stream contract, but deployed through a different factory.
+    let foreign = other_factory.deploy_stream_contract(&other_admin, &wasm_hash, &fake_salt(&env, 82), &None);
+    other_factory.deprecate_deployment(&other_admin, &foreign);
+
+    assert_eq!(
+        c.try_undeprecate_deployment(&admin, &foreign),
+        Err(Ok(FactoryError::UnknownDeployment))
+    );
+    assert_eq!(c.get_deployment_info(&foreign), None);
+    assert_eq!(c.get_deployed_contract_count(), 0);
+    // The other factory's record is not touched either.
+    assert_eq!(
+        other_factory.get_deployment_info(&foreign).unwrap().status,
+        DeploymentStatus::Deprecated
+    );
+}
+
+#[test]
+fn test_undeprecate_unknown_address_checks_admin_first() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (c, _, _) = setup_factory(&env);
+    let non_admin = Address::generate(&env);
+    let stranger = Address::generate(&env);
+    assert_eq!(
+        c.try_undeprecate_deployment(&non_admin, &stranger),
+        Err(Ok(FactoryError::Unauthorized))
+    );
+
+    // On an uninitialized factory the typed NotInitialized error wins.
+    let fresh = StreamFactoryClient::new(&env, &env.register(StreamFactory, ()));
+    assert_eq!(
+        fresh.try_undeprecate_deployment(&non_admin, &stranger),
+        Err(Ok(FactoryError::NotInitialized))
+    );
+}

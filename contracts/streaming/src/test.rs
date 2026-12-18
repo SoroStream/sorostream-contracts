@@ -1347,3 +1347,61 @@ fn test_reputation_not_credited_for_cancelled_one_shot_stream() {
     client.cancel(&stream_id);
     assert_eq!(client.get_reputation(&t.sender), 0);
 }
+
+// ── #1053: reject_proposal and discard_proposal both remove the proposal ────
+
+fn assert_proposal_gone(t: &TestEnv, proposal_id: u64) {
+    assert!(matches!(
+        t.client().try_get_proposal(&proposal_id),
+        Err(Ok(StreamingError::ProposalNotFound))
+    ));
+    let stored = t.env.as_contract(&t.contract, || {
+        t.env.storage().persistent().has(&DataKey::Proposal(proposal_id))
+    });
+    assert!(!stored, "proposal entry must be removed from persistent storage");
+}
+
+#[test]
+fn test_reject_proposal_removes_proposal() {
+    let t = TestEnv::new();
+    let proposal_id = setup_proposal(&t, 100);
+    let before = t.token_client().balance(&t.sender);
+
+    t.client().reject_proposal(&proposal_id, &t.recipient);
+
+    assert_proposal_gone(&t, proposal_id);
+    assert_eq!(t.token_client().balance(&t.sender), before + 1_000);
+}
+
+#[test]
+fn test_discard_proposal_removes_proposal() {
+    let t = TestEnv::new();
+    let proposal_id = setup_proposal(&t, 100);
+    let before = t.token_client().balance(&t.sender);
+
+    t.client().discard_proposal(&proposal_id, &t.sender);
+
+    assert_proposal_gone(&t, proposal_id);
+    assert_eq!(t.token_client().balance(&t.sender), before + 1_000);
+}
+
+#[test]
+fn test_reject_and_discard_only_remove_their_own_proposal() {
+    let t = TestEnv::new();
+    let rejected = setup_proposal(&t, 100);
+    let discarded = setup_proposal(&t, 100);
+    let kept = setup_proposal(&t, 100);
+
+    t.client().reject_proposal(&rejected, &t.recipient);
+    t.client().discard_proposal(&discarded, &t.sender);
+
+    assert_proposal_gone(&t, rejected);
+    assert_proposal_gone(&t, discarded);
+    assert_eq!(t.client().get_proposal(&kept).deposit, 1_000);
+
+    // A removed proposal can't be terminated again by the other path, and the
+    // contract still holds exactly the remaining proposal's escrow.
+    assert!(t.client().try_discard_proposal(&rejected, &t.sender).is_err());
+    assert!(t.client().try_reject_proposal(&discarded, &t.recipient).is_err());
+    assert_eq!(t.token_client().balance(&t.contract), 1_000);
+}
