@@ -563,3 +563,58 @@ fn test_queue_with_zero_quorum_snapshot_passes_on_any_positive_margin() {
         "Zero-quorum proposal with zero votes is a 0-vs-0 tie and must Defeat"
     );
 }
+
+#[test]
+fn test_guardian_veto_queued_proposal_happy_path() {
+    // Issue #896: happy-path for the guardian `veto()` flow. Verifies that:
+    //   1. The guardian can successfully veto a queued proposal (the only
+    //      terminal state `veto()` accepts is `Queued`).
+    //   2. After the veto the proposal status is `Vetoed`.
+    //   3. A subsequent `queue()` call fails with `VotingNotActive` because
+    //      the proposal is no longer `Active`.
+    //   4. A subsequent `execute()` call fails with `ProposalNotQueued`
+    //      because the proposal is `Vetoed`, not `Queued` or `Failed`.
+    let env = env_with_auth();
+    let id = env.register(GovernanceContract, ());
+    let c = GovernanceContractClient::new(&env, &id);
+
+    let admin = Address::generate(&env);
+    let guardian = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+
+    c.initialize(&admin, &guardian, &token, &0u64, &0u64, &0u64, &0u64);
+    env.ledger().set_timestamp(1000);
+
+    // Give the proposer a token balance so `create_proposal` passes the
+    // threshold check (threshold is 0, but minting is explicit).
+    let stellar_asset = soroban_sdk::token::StellarAssetClient::new(&env, &token);
+    stellar_asset.mint(&admin, &1);
+
+    let target = Address::generate(&env);
+    let function = soroban_sdk::Symbol::new(&env, "dummy");
+    let calldata: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::Vec::new(&env);
+    let prop_id = c.create_proposal(&admin, &target, &function, &calldata);
+
+    // Cast a vote so the proposal has a positive margin and can reach Queued.
+    c.vote(&admin, &prop_id, &true);
+
+    // Advance past vote_end so queue() is callable.
+    env.ledger().set_timestamp(env.ledger().timestamp() + 1_000_000);
+    c.queue(&prop_id);
+    assert_eq!(c.get_proposal(&prop_id).status, ProposalStatus::Queued);
+
+    // Guardian successfully vetoes the queued proposal.
+    c.veto(&guardian, &prop_id);
+    assert_eq!(c.get_proposal(&prop_id).status, ProposalStatus::Vetoed);
+
+    // queue() fails: proposal is Vetoed, not Active → VotingNotActive.
+    let queue_result = c.try_queue(&prop_id);
+    assert_eq!(queue_result, Err(Ok(GovernanceError::VotingNotActive)));
+
+    // execute() fails: proposal is Vetoed, not Queued/Failed → ProposalNotQueued.
+    let exec_result = c.try_execute(&prop_id);
+    assert_eq!(exec_result, Err(Ok(GovernanceError::ProposalNotQueued)));
+}

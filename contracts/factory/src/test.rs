@@ -592,3 +592,41 @@ fn test_get_active_deployed_contracts_missing_info_treated_as_active() {
     // Verify the info is indeed missing.
     assert!(c.get_deployment_info(&second).is_none());
 }
+
+// ---------------------------------------------------------------------------
+// Tests — Issue #952: get_deployed_contract_count matches Vec length
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_deployed_contract_count_matches_vec_length() {
+    // Integration test: deploys 5 contracts with distinct salts, then
+    // asserts that get_deployed_contract_count() equals the length of the
+    // Vec returned by get_deployed_contracts(start=0, limit=count).
+    // Guards against off-by-one discrepancies between the persistent counter
+    // and the per-index storage entries.
+    let env = Env::default();
+    env.mock_all_auths();
+    let factory_id = env.register(StreamFactory, ());
+    let c = StreamFactoryClient::new(&env, &factory_id);
+    let admin = Address::generate(&env);
+    c.initialize(&admin);
+
+    let wasm_hash = upload_child_wasm(&env);
+
+    // Deploy 5 stream contracts using distinct salts (11..=15 to avoid
+    // colliding with any salt used in earlier tests in this file).
+    for i in 11u8..=15 {
+        c.deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, i), &None);
+    }
+
+    let count = c.get_deployed_contract_count();
+    assert!(count >= 5, "expected at least 5 deployed contracts, got {count}");
+
+    let contracts = c.get_deployed_contracts(&0, &count);
+    assert_eq!(
+        contracts.len() as u32,
+        count,
+        "get_deployed_contract_count() ({count}) must equal get_deployed_contracts(0, count).len() ({})",
+        contracts.len(),
+    );
+}

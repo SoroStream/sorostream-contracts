@@ -189,6 +189,29 @@ impl StreamFactory {
     ///
     /// # Returns
     /// The `Address` of the newly deployed child contract.
+    ///
+    /// # Salt collision semantics
+    ///
+    /// The child address is derived via
+    /// `env.deployer().with_current_contract(salt)`, which uses the
+    /// **factory contract's own address** as the deployer source — not the
+    /// `admin` argument. The resulting child address is therefore a function
+    /// of `(factory_address, salt)` only; the admin identity plays no part.
+    ///
+    /// Two consequences follow:
+    ///
+    /// * **Same-admin salt reuse** (issue #952): re-deploying with a salt
+    ///   that was already used under this factory panics at the Soroban host
+    ///   level with a contract-already-exists error, regardless of which
+    ///   admin is current.
+    ///
+    /// * **Cross-admin salt reuse**: if admin ownership is ever transferred
+    ///   and the new admin supplies a salt previously used by the old admin,
+    ///   the collision behaves identically — the deployment fails
+    ///   predictably because the derived address is determined by the
+    ///   factory's address and the salt, not by the caller's identity.
+    ///   There is no per-admin salt namespace; all admins share a single
+    ///   salt space for the lifetime of this factory instance.
     pub fn deploy_stream_contract(
         env: Env,
         admin: Address,
