@@ -10,6 +10,27 @@
 //! 4. After the 48-hour timelock the proposal is executable via `execute`.
 //! 5. The guardian may `veto` a queued proposal before it executes.
 //! A proposer may withdraw their proposal while it is still active.
+//!
+//! ## Quorum basis (#1064)
+//!
+//! `quorum` is an **absolute amount of vote weight** (token base units), not a
+//! fraction of the token supply. `queue` compares `votes_for + votes_against`
+//! against that number and never reads the token's total supply.
+//!
+//! The value is **snapshotted per proposal**: `create_proposal` copies the
+//! governance-wide quorum into [`Proposal::quorum`], and `queue` only uses
+//! that copy. As a result, for a proposal that is already open:
+//!
+//! * minting or burning governance tokens does not change the number of votes
+//!   it needs (it only changes how large that number is relative to supply);
+//! * a later `set_quorum` call does not change it; the new value applies to
+//!   proposals created afterwards.
+//!
+//! Voter *weight* is not snapshotted (see `vote` and #920), so the quorum is
+//! fixed while the weight that can reach it is live. Admins who want the
+//! quorum to track supply must call `set_quorum` themselves when supply
+//! changes significantly; existing proposals keep the quorum they were
+//! created with.
 
 #[cfg(test)]
 mod test;
@@ -187,7 +208,8 @@ impl GovernanceContract {
     ///
     /// * `token` — governance token used to check balances and vote weight.
     /// * `proposal_threshold` — minimum token balance required to create a proposal.
-    /// * `quorum` — minimum total votes (for + against) required for a proposal to pass.
+    /// * `quorum` — minimum total votes (for + against) required for a proposal to pass,
+    ///   as an absolute token amount (not a share of supply); see "Quorum basis".
     /// * `voting_period` — seconds the voting window stays open (0 = default 7 days, max 1 year).
     /// * `timelock_period` — seconds between queue and execution (0 = default 48 h, max 1 year).
     #[allow(clippy::too_many_arguments)]
@@ -647,6 +669,11 @@ impl GovernanceContract {
     }
 
     /// Updates the quorum. Only admin may call this.
+    ///
+    /// `quorum` is an absolute token amount, not a share of supply. The new
+    /// value applies only to proposals created after this call; open proposals
+    /// keep the quorum snapshotted at their `create_proposal` (see "Quorum
+    /// basis" in the module docs).
     pub fn set_quorum(env: Env, quorum: u64) -> Result<(), GovernanceError> {
         check_admin(&env);
         env.storage().instance().set(&Symbol::new(&env, QUORUM_KEY), &quorum);

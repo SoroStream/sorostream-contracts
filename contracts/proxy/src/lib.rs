@@ -40,6 +40,41 @@ pub enum ProxyError {
     /// `MigrationFailed`. Kept to preserve the error code numbering.
     MigrationAlreadyApplied = 5,
     MigrationFailed = 6,
+    /// `migrate` was given a `from_version` or `to_version` that is not a
+    /// well-formed version string (see [`is_valid_version`]).
+    InvalidVersionFormat = 7,
+}
+
+/// Longest accepted `migrate` version string, in bytes.
+pub const MAX_VERSION_LEN: u32 = 32;
+
+/// Returns `true` if `version` follows the migration version convention (#1069):
+/// an optional lowercase `v` followed by one to three dot-separated decimal
+/// components, e.g. `1`, `v2`, `1.0`, `v1.2.3`. At most [`MAX_VERSION_LEN`]
+/// bytes; no signs, whitespace, empty components or pre-release suffixes.
+pub fn is_valid_version(version: &String) -> bool {
+    let len = version.len();
+    if len == 0 || len > MAX_VERSION_LEN {
+        return false;
+    }
+    let mut buf = [0u8; MAX_VERSION_LEN as usize];
+    let bytes = &mut buf[..len as usize];
+    version.copy_into_slice(bytes);
+    let body: &[u8] = match bytes.split_first() {
+        Some((b'v', rest)) => rest,
+        _ => bytes,
+    };
+    if body.is_empty() {
+        return false;
+    }
+    let mut components = 0u32;
+    for component in body.split(|b| *b == b'.') {
+        if component.is_empty() || !component.iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+        components += 1;
+    }
+    components <= 3
 }
 
 fn read_admin(env: &Env) -> Option<Address> {
@@ -284,6 +319,16 @@ impl ProxyContract {
     /// The implementation is responsible for idempotency guards.
     /// `to_version` must differ from `from_version` to ensure a meaningful migration.
     ///
+    /// ## Version string format (#1069)
+    ///
+    /// Both strings must satisfy [`is_valid_version`]: an optional lowercase
+    /// `v` and one to three dot-separated decimal components (`"1"`, `"v2"`,
+    /// `"1.0"`, `"v1.2.3"`), at most [`MAX_VERSION_LEN`] bytes. Anything else
+    /// (`""`, `"1."`, `"1.0-beta"`, `" 1.0"`, `"V1"`, `"1.2.3.4"`) is rejected
+    /// with [`ProxyError::InvalidVersionFormat`] before the implementation is
+    /// called, so implementation contracts may rely on this shape. The stream
+    /// contract's versions (`"1.0.0"`) already follow it.
+    ///
     /// ## Version-string vs stored storage version
     ///
     /// `from_version` and `to_version` are **caller-supplied strings** that
@@ -313,6 +358,9 @@ impl ProxyContract {
         to_version: String,
     ) -> Result<(), ProxyError> {
         let _admin = check_admin(&env)?;
+        if !is_valid_version(&from_version) || !is_valid_version(&to_version) {
+            return Err(ProxyError::InvalidVersionFormat);
+        }
         // Validate that to_version differs from from_version
         if from_version == to_version {
             return Err(ProxyError::MigrationFailed);
@@ -339,6 +387,7 @@ impl ProxyContract {
 
 #[cfg(test)]
 mod test {
+    extern crate std;
     use super::*;
     use soroban_sdk::{contracterror, contractimpl, contract, testutils::Address as _, Address, BytesN, Env};
 
@@ -814,5 +863,73 @@ mod test {
         assert!(result.is_err(),
             "second migrate must fail because the implementation's idempotency \
              flag is set; the proxy has no guard of its own");
+    }
+
+    // -----------------------------------------------------------------------
+    // #1069: migrate() version strings must be well-formed
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_is_valid_version_accepts_convention() {
+        let env = Env::default();
+        for v in ["0", "1", "v2", "1.0", "v1.0", "1.0.0", "v10.20.30", "v99.0"] {
+            assert!(is_valid_version(&String::from_str(&env, v)), "{v} should be valid");
+        }
+        let longest = "1".repeat(MAX_VERSION_LEN as usize);
+        assert!(is_valid_version(&String::from_str(&env, &longest)));
+    }
+
+    #[test]
+    fn test_is_valid_version_rejects_malformed() {
+        let env = Env::default();
+        for v in [
+            "", "v", "V1", "1.", ".1", "1..0", "1.2.3.4", "1.0-beta", "1.0.0+build",
+            " 1.0", "1.0 ", "-1", "+1", "a.b", "vv1", "1,0", "v1.x",
+        ] {
+            assert!(!is_valid_version(&String::from_str(&env, v)), "{v:?} should be invalid");
+        }
+        let too_long = "1".repeat(MAX_VERSION_LEN as usize + 1);
+        assert!(!is_valid_version(&String::from_str(&env, &too_long)));
+    }
+
+    #[test]
+    fn test_migrate_rejects_malformed_versions_before_calling_implementation() {
+        let (env, contract_id, admin, impl_hash) = setup();
+        let impl_id = env.register(OneShotMigrationContract, ());
+        let c = ProxyContractClient::new(&env, &contract_id);
+        c.initialize(&admin, &impl_hash, &1u32);
+
+        let good = String::from_str(&env, "1.0.0");
+        let bad = String::from_str(&env, "2.0-rc1");
+        assert_eq!(
+            c.try_migrate(&impl_id, &good, &bad),
+            Err(Ok(ProxyError::InvalidVersionFormat))
+        );
+        assert_eq!(
+            c.try_migrate(&impl_id, &bad, &good),
+            Err(Ok(ProxyError::InvalidVersionFormat))
+        );
+        let empty = String::from_str(&env, "");
+        assert_eq!(
+            c.try_migrate(&impl_id, &empty, &empty),
+            Err(Ok(ProxyError::InvalidVersionFormat))
+        );
+
+        // The one-shot implementation was never reached: a valid migration
+        // still succeeds the first time.
+        c.migrate(&impl_id, &good, &String::from_str(&env, "2.0.0"));
+    }
+
+    #[test]
+    fn test_migrate_format_check_runs_after_admin_check() {
+        let env = Env::default();
+        let contract_id = env.register(ProxyContract, ());
+        let c = ProxyContractClient::new(&env, &contract_id);
+        let impl_id = Address::generate(&env);
+        // Uninitialized proxy: NotInitialized wins over a malformed version.
+        assert_eq!(
+            c.try_migrate(&impl_id, &String::from_str(&env, "x"), &String::from_str(&env, "y")),
+            Err(Ok(ProxyError::NotInitialized))
+        );
     }
 }
