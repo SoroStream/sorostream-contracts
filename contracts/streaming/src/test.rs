@@ -958,6 +958,69 @@ fn test_reputation_does_not_underflow() {
     assert_eq!(client.get_reputation(&t.sender), 0);
 }
 
+// ── #1051: decrement_reputation saturates at 0 ───────────────────────────────
+
+/// Calls `storage::decrement_reputation` directly (inside the contract's
+/// storage context) on an address that has never earned reputation.
+#[test]
+fn test_decrement_reputation_at_zero_stays_zero() {
+    let t = TestEnv::new();
+    let fresh = Address::generate(&t.env);
+
+    t.env.as_contract(&t.contract, || {
+        assert_eq!(storage::get_reputation(&t.env, &fresh), 0);
+        storage::decrement_reputation(&t.env, &fresh);
+        assert_eq!(storage::get_reputation(&t.env, &fresh), 0, "0 - 1 must saturate to 0");
+
+        // Repeated decrements never wrap to u64::MAX.
+        for _ in 0..5 {
+            storage::decrement_reputation(&t.env, &fresh);
+        }
+        assert_eq!(storage::get_reputation(&t.env, &fresh), 0);
+    });
+    assert_eq!(t.client().get_reputation(&fresh), 0);
+}
+
+#[test]
+fn test_decrement_reputation_from_one_reaches_zero_then_saturates() {
+    let t = TestEnv::new();
+    let addr = Address::generate(&t.env);
+    let other = Address::generate(&t.env);
+
+    t.env.as_contract(&t.contract, || {
+        storage::increment_reputation(&t.env, &addr);
+        storage::increment_reputation(&t.env, &other);
+        storage::decrement_reputation(&t.env, &addr);
+        assert_eq!(storage::get_reputation(&t.env, &addr), 0);
+        storage::decrement_reputation(&t.env, &addr);
+        assert_eq!(storage::get_reputation(&t.env, &addr), 0);
+        // Other addresses are untouched.
+        assert_eq!(storage::get_reputation(&t.env, &other), 1);
+    });
+}
+
+/// End to end: the first and only action of a sender is cancelling a stream
+/// it never renewed; its reputation stays 0 and a later renewal counts from 0.
+#[test]
+fn test_cancel_with_zero_reputation_then_renewal_counts_from_zero() {
+    let t = TestEnv::new();
+    let client = t.client();
+    let start = t.now();
+    let cancelled = client.create_stream(
+        &t.sender, &t.recipient, &t.token, &1_000_i128, &start, &(start + 1_000), &false,
+    );
+    client.cancel(&cancelled);
+    assert_eq!(client.get_reputation(&t.sender), 0);
+
+    let renewing = client.create_stream(
+        &t.sender, &t.recipient, &t.token, &1_000_i128, &start, &(start + 1_000), &true,
+    );
+    t.set_time(start + 1_000);
+    t.approve_renewals(&t.sender, 1_000);
+    client.renew(&renewing);
+    assert_eq!(client.get_reputation(&t.sender), 1, "no hidden debt from the earlier cancel");
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 //  4. 2-of-2 multisig proposal flow
 // ─────────────────────────────────────────────────────────────────────────────
