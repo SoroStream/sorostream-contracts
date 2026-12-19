@@ -296,9 +296,19 @@ impl ProxyContract {
 
     /// Upgrades the proxy contract's own WASM (not the implementation).
     ///
-    /// This is separate from `upgrade()` which replaces the implementation hash.
-    /// `expected_storage_version` must match the current storage layout version.
-    /// Publishes a ProxyProxyUpgraded event when the upgrade succeeds.
+    /// This is separate from `upgrade()` and the two are not aliases:
+    ///
+    /// * `upgrade(new_impl_hash, expected, new_storage_version)` only
+    ///   rewrites the stored implementation hash and storage version; the
+    ///   proxy's own code is untouched, and it publishes `ProxyUpgraded`.
+    /// * `upgrade_proxy(new_wasm_hash, expected)` replaces this contract's
+    ///   own WASM via `update_current_contract_wasm`; it takes no
+    ///   `new_storage_version` because the storage layout version is not
+    ///   changed by swapping the proxy code, and the stored implementation
+    ///   hash is left as-is. It publishes `ProxyProxyUpgraded`.
+    ///
+    /// `expected_storage_version` must match the current storage layout
+    /// version in both cases, and is checked before any state changes.
     pub fn upgrade_proxy(
         env: Env,
         new_wasm_hash: BytesN<32>,
