@@ -906,3 +906,50 @@ fn test_proposal_count_stable_after_cancel_and_veto() {
     assert_eq!(next_id, vetoed_id + 1);
     assert_eq!(c.proposal_count(), 3);
 }
+
+/// Issue #914: admin-gated entry points must return the typed
+/// `GovernanceError::NotInitialized` on an uninitialized contract instead of
+/// panicking via `.expect("governance not initialized")` in `check_admin()`.
+#[test]
+fn test_admin_gated_entry_points_return_not_initialized_before_init() {
+    let env = env_with_auth();
+    let id = env.register(GovernanceContract, ());
+    let c = GovernanceContractClient::new(&env, &id);
+
+    let new_guardian = Address::generate(&env);
+    let new_admin = Address::generate(&env);
+    // Valid argument values so the NotInitialized check is what fails.
+    let threshold: u64 = 1;
+    let quorum: u64 = 1;
+    let voting_period: u64 = 24 * 60 * 60;
+    let timelock_period: u64 = 48 * 60 * 60;
+
+    assert_eq!(
+        c.try_set_guardian(&new_guardian),
+        Err(Ok(GovernanceError::NotInitialized))
+    );
+    assert_eq!(
+        c.try_propose_guardian(&new_guardian),
+        Err(Ok(GovernanceError::NotInitialized))
+    );
+    assert_eq!(
+        c.try_set_proposal_threshold(&threshold),
+        Err(Ok(GovernanceError::NotInitialized))
+    );
+    assert_eq!(
+        c.try_set_quorum(&quorum),
+        Err(Ok(GovernanceError::NotInitialized))
+    );
+    assert_eq!(
+        c.try_set_voting_period(&voting_period),
+        Err(Ok(GovernanceError::NotInitialized))
+    );
+    assert_eq!(
+        c.try_set_timelock_period(&timelock_period),
+        Err(Ok(GovernanceError::NotInitialized))
+    );
+    assert_eq!(
+        c.try_propose_admin(&new_admin),
+        Err(Ok(GovernanceError::NotInitialized))
+    );
+}

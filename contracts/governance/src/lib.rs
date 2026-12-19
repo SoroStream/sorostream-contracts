@@ -148,10 +148,10 @@ fn read_pending_guardian(env: &Env) -> Option<Address> {
     env.storage().instance().get(&Symbol::new(env, PENDING_GUARDIAN_KEY))
 }
 
-fn check_admin(env: &Env) {
-    read_admin(env)
-        .expect("governance not initialized")
-        .require_auth();
+fn check_admin(env: &Env) -> Result<Address, GovernanceError> {
+    let admin = read_admin(env).ok_or(GovernanceError::NotInitialized)?;
+    admin.require_auth();
+    Ok(admin)
 }
 
 fn proposal_key(id: u64) -> u64 {
@@ -652,7 +652,7 @@ impl GovernanceContract {
     /// transfers should use [`propose_guardian`] followed by
     /// [`accept_guardian`] so the new address must confirm the handoff.
     pub fn set_guardian(env: Env, new_guardian: Address) -> Result<(), GovernanceError> {
-        check_admin(&env);
+        let _admin = check_admin(&env)?;
         let key = Symbol::new(&env, GUARDIAN_KEY);
         let old: Address = env.storage().instance().get(&key).ok_or(GovernanceError::NotInitialized)?;
         env.storage().instance().set(&key, &new_guardian);
@@ -666,7 +666,7 @@ impl GovernanceContract {
     /// two-step transfer, mirroring the admin propose/accept flow and avoiding
     /// an accidental lockout from a typo'd address.
     pub fn propose_guardian(env: Env, new_guardian: Address) -> Result<(), GovernanceError> {
-        check_admin(&env);
+        let _admin = check_admin(&env)?;
         env.storage()
             .instance()
             .set(&Symbol::new(&env, PENDING_GUARDIAN_KEY), &new_guardian);
@@ -700,7 +700,7 @@ impl GovernanceContract {
     /// address, including one holding no tokens, create proposals, so it is
     /// rejected as a misconfiguration with `InvalidParam`.
     pub fn set_proposal_threshold(env: Env, threshold: u64) -> Result<(), GovernanceError> {
-        check_admin(&env);
+        let _admin = check_admin(&env)?;
         if threshold == 0 {
             return Err(GovernanceError::InvalidParam);
         }
@@ -717,7 +717,7 @@ impl GovernanceContract {
     /// keep the quorum snapshotted at their `create_proposal` (see "Quorum
     /// basis" in the module docs).
     pub fn set_quorum(env: Env, quorum: u64) -> Result<(), GovernanceError> {
-        check_admin(&env);
+        let _admin = check_admin(&env)?;
         let old = get_u64(&env, QUORUM_KEY, 0);
         env.storage().instance().set(&Symbol::new(&env, QUORUM_KEY), &quorum);
         env.events().publish((Symbol::new(&env, "QuorumUpdated"),), (old, quorum));
@@ -729,7 +729,7 @@ impl GovernanceContract {
     /// `seconds` must be at least `MIN_VOTING_PERIOD` (1 day) and at most
     /// `MAX_GOVERNANCE_PERIOD` (1 year); otherwise `InvalidParam` is returned.
     pub fn set_voting_period(env: Env, seconds: u64) -> Result<(), GovernanceError> {
-        check_admin(&env);
+        let _admin = check_admin(&env)?;
         if seconds < MIN_VOTING_PERIOD || seconds > MAX_GOVERNANCE_PERIOD {
             return Err(GovernanceError::InvalidParam);
         }
@@ -744,7 +744,7 @@ impl GovernanceContract {
     /// `seconds` must be at least `MIN_TIMELOCK_PERIOD` (48 hours) and at most
     /// `MAX_GOVERNANCE_PERIOD` (1 year); otherwise `InvalidParam` is returned.
     pub fn set_timelock_period(env: Env, seconds: u64) -> Result<(), GovernanceError> {
-        check_admin(&env);
+        let _admin = check_admin(&env)?;
         if seconds < MIN_TIMELOCK_PERIOD || seconds > MAX_GOVERNANCE_PERIOD {
             return Err(GovernanceError::InvalidParam);
         }
@@ -756,7 +756,7 @@ impl GovernanceContract {
 
     /// Proposes a new admin. Only admin may call this.
     pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), GovernanceError> {
-        check_admin(&env);
+        let _admin = check_admin(&env)?;
         env.storage().instance().set(&Symbol::new(&env, PENDING_ADMIN_KEY), &new_admin);
         env.events().publish(
             (Symbol::new(&env, "AdminTransferProposed"),),
