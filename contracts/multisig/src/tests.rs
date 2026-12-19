@@ -231,3 +231,58 @@ fn self_targeting_add_owner_intent_runs_through_propose_and_approve() {
     assert_eq!(client.owner_count(), 3);
     assert_eq!(client.get_intent(&id).status, IntentStatus::Executed);
 }
+
+// ── #1089: a self-targeting intent for a non-admin function ────────────────
+
+/// Complement to #940 (the three self-gated admin methods): an intent that
+/// targets the multisig itself but names some other function — a read-only
+/// method (`get_threshold`) or a method that does not exist at all — is
+/// accepted and stored by `propose`, because `propose` imposes no
+/// restriction on target/function/calldata. The rejection happens only at
+/// execution time: once the threshold is reached, self-dispatch has no
+/// handler for the function, so `approve` returns `InvalidCalldata` and
+/// the approval is reverted (the intent stays `Pending` with only the
+/// earlier approvals recorded). This pins that behaviour as intentional.
+#[test]
+fn self_targeting_non_admin_intent_is_stored_but_rejected_at_execution() {
+    for function in ["get_threshold", "no_such_method"] {
+        let (env, contract_id, owner, second_owner) = setup();
+        let client = MultiSigContractClient::new(&env, &contract_id);
+
+        // propose() stores the intent verbatim; it does not reject a
+        // self-targeting function outside the admin set.
+        let id = client.propose(
+            &owner,
+            &contract_id,
+            &Symbol::new(&env, function),
+            &Bytes::new(&env),
+            &u64::MAX,
+        );
+        let intent = client.get_intent(&id);
+        assert_eq!(intent.target, contract_id);
+        assert_eq!(intent.function, Symbol::new(&env, function));
+        assert_eq!(intent.status, IntentStatus::Pending);
+        assert_eq!(intent.approval_count, 0);
+
+        // The first approval is below the 2-of-2 threshold, so nothing is
+        // dispatched yet.
+        assert!(!client.approve(&owner, &id));
+
+        // The second approval reaches the threshold and triggers
+        // self-dispatch, which has no handler for this function: approve
+        // fails with InvalidCalldata rather than executing anything.
+        assert_eq!(
+            client.try_approve(&second_owner, &id),
+            Err(Ok(MultiSigError::InvalidCalldata)),
+            "self-targeting {function} must be rejected at execution time"
+        );
+
+        // The failed approval is reverted: the intent is still Pending with
+        // only the first approval recorded, and no state changed.
+        let intent = client.get_intent(&id);
+        assert_eq!(intent.status, IntentStatus::Pending);
+        assert_eq!(intent.approval_count, 1);
+        assert_eq!(client.owner_count(), 2);
+        assert_eq!(client.get_threshold(), 2);
+    }
+}

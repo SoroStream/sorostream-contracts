@@ -382,6 +382,52 @@ mod issue_803_tests {
             assert_ne!(never_assigned, assigned_then_revoked);
         });
     }
+
+    // Issue #1080: holding admin AND analytics at once grants access
+    // exactly as holding either role alone, with no double-counting.
+    #[test]
+    fn require_analytics_or_admin_when_caller_holds_both_roles() {
+        let env = Env::default();
+        let contract_id = env.register(crate::SoroStreamContract, ());
+        let admin = Address::generate(&env);
+        let analytics_only = Address::generate(&env);
+        let neither = Address::generate(&env);
+
+        env.as_contract(&contract_id, || {
+            env.storage()
+                .instance()
+                .set(&Symbol::new(&env, "admin"), &admin);
+
+            // Admin only: access granted via the admin side.
+            assert_eq!(require_analytics_or_admin(&env, &admin, &admin), Ok(()));
+
+            // Both roles on the same address: still a single Ok, and each
+            // role slot reports that one address exactly once.
+            set_analytics_role(&env, &admin);
+            assert_eq!(require_analytics_or_admin(&env, &admin, &admin), Ok(()));
+            assert_eq!(require_analytics(&env, &admin), Ok(()));
+            assert!(has_any_role(&env, &admin, &admin));
+            let holders = get_role_holders(&env);
+            assert_eq!(holders.super_admin, Some(admin.clone()));
+            assert_eq!(holders.analytics, Some(admin.clone()));
+
+            // Analytics only (different address): same Ok result.
+            set_analytics_role(&env, &analytics_only);
+            assert_eq!(
+                require_analytics_or_admin(&env, &analytics_only, &admin),
+                Ok(())
+            );
+
+            // Neither role: rejected, and revoking analytics from the admin
+            // leaves admin-side access intact (no conflicting precedence).
+            assert_eq!(
+                require_analytics_or_admin(&env, &neither, &admin),
+                Err(crate::errors::StreamError::NotAuthorized)
+            );
+            revoke_analytics_role(&env);
+            assert_eq!(require_analytics_or_admin(&env, &admin, &admin), Ok(()));
+        });
+    }
 }
 
 // ── Role-only auth helpers (no SuperAdmin fallback) ──────────────────────────
