@@ -1347,3 +1347,71 @@ fn test_reputation_not_credited_for_cancelled_one_shot_stream() {
     client.cancel(&stream_id);
     assert_eq!(client.get_reputation(&t.sender), 0);
 }
+
+/// Issue #1095: `propose_stream` derives `expiry_ledger` as
+/// `env.ledger().sequence() + approval_window_ledgers`, so a zero window is
+/// the already-expired-at-creation case. It must be rejected outright --
+/// no proposal stored and no deposit escrowed -- rather than silently
+/// creating an immediately-expired, unusable proposal.
+#[test]
+fn test_propose_stream_rejects_already_expired_expiry() {
+    let t = TestEnv::new();
+    let bal_before = t.token_client().balance(&t.sender);
+
+    let result = t.client().try_propose_stream(
+        &t.sender,
+        &t.recipient,
+        &t.token,
+        &1_000_i128,
+        &1_000_u64,
+        &false,
+        &t.recipient,
+        &0_u32, // expiry_ledger == current sequence: already expired
+    );
+    assert!(result.is_err(), "zero approval window must be rejected");
+    assert_eq!(
+        t.token_client().balance(&t.sender),
+        bal_before,
+        "rejected proposal must not escrow the deposit"
+    );
+    // Nothing was stored under the first proposal id.
+    assert!(t.client().try_get_proposal(&0_u64).is_err());
+}
+
+/// Issue #1096: a stream activated via `approve_proposal` has no
+/// pre-approved renewal allowance (the proposal only escrowed the initial
+/// deposit), so `renew()` must fail without a sender allowance exactly as
+/// it does for a `create_stream` stream.
+#[test]
+fn test_renew_after_approve_proposal_fails_without_allowance() {
+    let t = TestEnv::new();
+    let proposal_id = t.client().propose_stream(
+        &t.sender,
+        &t.recipient,
+        &t.token,
+        &1_000_i128,
+        &1_000_u64,
+        &true, // auto_renew
+        &t.recipient,
+        &100_u32,
+    );
+    let stream_id = t.client().approve_proposal(&proposal_id);
+    let stream = t.client().get_stream(&stream_id);
+    assert!(stream.auto_renew);
+
+    // The proposal never accounted for a renewal allowance: revoke the
+    // blanket allowance TestEnv grants so none remains.
+    t.token_client()
+        .approve(&t.sender, &t.contract, &0, &(t.seq() + 1_000));
+
+    t.set_time(stream.end_time);
+    assert!(
+        t.client().try_renew(&stream_id).is_err(),
+        "renewal without sender allowance must fail"
+    );
+    // The failed renewal left the stream untouched.
+    let after = t.client().get_stream(&stream_id);
+    assert_eq!(after.start_time, stream.start_time);
+    assert_eq!(after.end_time, stream.end_time);
+    assert_eq!(after.claimed, 0);
+}

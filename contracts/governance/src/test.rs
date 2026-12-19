@@ -16,6 +16,105 @@ fn default_token(env: &Env) -> Address {
     Address::generate(env)
 }
 
+/// Target contract for the execute() atomicity test (issue #1107). `write`
+/// records a side effect; `write_then_fail` records the same side effect
+/// and then panics, so a test can observe whether the write survived.
+#[soroban_sdk::contract]
+pub struct AtomicityTarget;
+
+#[soroban_sdk::contractimpl]
+impl AtomicityTarget {
+    pub fn write(env: Env) {
+        let writes: u32 = env.storage().instance().get(&"writes").unwrap_or(0);
+        env.storage().instance().set(&"writes", &(writes + 1));
+    }
+
+    pub fn write_then_fail(env: Env) {
+        let writes: u32 = env.storage().instance().get(&"writes").unwrap_or(0);
+        env.storage().instance().set(&"writes", &(writes + 1));
+        panic!("atomicity target failure");
+    }
+
+    pub fn writes(env: Env) -> u32 {
+        env.storage().instance().get(&"writes").unwrap_or(0)
+    }
+}
+
+/// Creates a proposal against `target`/`function`, votes it through with a
+/// freshly minted voter (vote tokens are escrowed per proposal, so each
+/// proposal needs its own voter), queues it, and advances the ledger to
+/// its eta so it is immediately executable.
+fn queued_proposal(
+    env: &Env,
+    c: &GovernanceContractClient,
+    admin: &Address,
+    token: &Address,
+    target: &Address,
+    function: &str,
+) -> u64 {
+    let calldata: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::Vec::new(env);
+    let prop_id = c.create_proposal(
+        admin,
+        target,
+        &soroban_sdk::Symbol::new(env, function),
+        &calldata,
+    );
+    let voter = Address::generate(env);
+    soroban_sdk::token::StellarAssetClient::new(env, token).mint(&voter, &1);
+    c.vote(&voter, &prop_id, &true);
+    let proposal = c.get_proposal(&prop_id);
+    env.ledger().set_timestamp(proposal.vote_end + 1);
+    c.queue(&prop_id);
+    let queued = c.get_proposal(&prop_id);
+    env.ledger().set_timestamp(queued.eta);
+    prop_id
+}
+
+/// Issue #1107: execute() is atomic. A target call that writes and then
+/// fails leaves neither its side effect nor an `Executed` status behind;
+/// a target call that succeeds persists both its side effect and the
+/// `Executed` status. There is no outcome where only one half is durable.
+#[test]
+fn test_execute_is_atomic_target_effects_and_status_together() {
+    let env = env_with_auth();
+    let id = env.register(GovernanceContract, ());
+    let c = GovernanceContractClient::new(&env, &id);
+    let target_id = env.register(AtomicityTarget, ());
+    let target = AtomicityTargetClient::new(&env, &target_id);
+
+    let admin = Address::generate(&env);
+    let guardian = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+    c.initialize(&admin, &guardian, &token, &0u64, &0u64, &1u64, &1u64);
+    env.ledger().set_timestamp(1_000);
+
+    // Failure half: the target writes, then panics. Neither the write nor
+    // an Executed status may persist.
+    let failing = queued_proposal(&env, &c, &admin, &token, &target_id, "write_then_fail");
+    let result = c.try_execute(&failing);
+    assert_eq!(result, Err(Ok(GovernanceError::InvokeFailed)));
+    assert_eq!(
+        target.writes(),
+        0,
+        "a failed target call's writes must be rolled back"
+    );
+    assert_ne!(
+        c.get_proposal(&failing).status,
+        ProposalStatus::Executed,
+        "a failed execution must not record Executed"
+    );
+
+    // Success half: the target write and the Executed status persist
+    // together.
+    let succeeding = queued_proposal(&env, &c, &admin, &token, &target_id, "write");
+    c.execute(&succeeding);
+    assert_eq!(target.writes(), 1);
+    assert_eq!(c.get_proposal(&succeeding).status, ProposalStatus::Executed);
+}
+
 #[test]
 fn test_set_guardian_single_step_still_works() {
     let env = env_with_auth();
@@ -562,4 +661,50 @@ fn test_queue_with_zero_quorum_snapshot_passes_on_any_positive_margin() {
         ProposalStatus::Defeated,
         "Zero-quorum proposal with zero votes is a 0-vs-0 tie and must Defeat"
     );
+}
+
+/// Issue #1097: `proposal_count()` is the monotonic ID-assignment counter
+/// (total proposals ever created), not an active-proposal count: neither
+/// `cancel_proposal` nor `veto` may decrement it, and IDs keep advancing.
+#[test]
+fn test_proposal_count_stable_after_cancel_and_veto() {
+    let env = env_with_auth();
+    let id = env.register(GovernanceContract, ());
+    let c = GovernanceContractClient::new(&env, &id);
+    let admin = Address::generate(&env);
+    let guardian = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = env.register_stellar_asset_contract_v2(token_admin).address();
+    c.initialize(&admin, &guardian, &token, &0u64, &0u64, &0u64, &0u64);
+    env.ledger().set_timestamp(1_000);
+
+    let target = Address::generate(&env);
+    let function = soroban_sdk::Symbol::new(&env, "noop");
+    let calldata: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::Vec::new(&env);
+
+    // Cancel path.
+    let cancelled_id = c.create_proposal(&admin, &target, &function, &calldata);
+    assert_eq!(c.proposal_count(), 1);
+    c.cancel_proposal(&admin, &cancelled_id);
+    assert_eq!(c.get_proposal(&cancelled_id).status, ProposalStatus::Cancelled);
+    assert_eq!(c.proposal_count(), 1, "cancel must not decrement the counter");
+
+    // Veto path: pass and queue a second proposal, then veto it.
+    let vetoed_id = c.create_proposal(&admin, &target, &function, &calldata);
+    assert_eq!(vetoed_id, cancelled_id + 1);
+    assert_eq!(c.proposal_count(), 2);
+    let voter = Address::generate(&env);
+    soroban_sdk::token::StellarAssetClient::new(&env, &token).mint(&voter, &1);
+    c.vote(&voter, &vetoed_id, &true);
+    env.ledger().set_timestamp(env.ledger().timestamp() + 1_000_000);
+    c.queue(&vetoed_id);
+    assert_eq!(c.get_proposal(&vetoed_id).status, ProposalStatus::Queued);
+    c.veto(&guardian, &vetoed_id);
+    assert_eq!(c.get_proposal(&vetoed_id).status, ProposalStatus::Vetoed);
+    assert_eq!(c.proposal_count(), 2, "veto must not decrement the counter");
+
+    // IDs continue from the counter, never reusing a removed proposal's id.
+    let next_id = c.create_proposal(&admin, &target, &function, &calldata);
+    assert_eq!(next_id, vetoed_id + 1);
+    assert_eq!(c.proposal_count(), 3);
 }

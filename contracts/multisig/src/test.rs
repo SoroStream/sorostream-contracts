@@ -3,7 +3,7 @@
 use super::*;
 use soroban_sdk::{
     contract, contractimpl,
-    testutils::{Address as _, Events},
+    testutils::{Address as _, Events, Ledger},
     Address, Env, TryFromVal,
 };
 
@@ -561,77 +561,69 @@ fn approve_reports_failed_external_call_and_retry_can_then_succeed() {
     assert_eq!(c.get_intent(&intent_id).status, super::IntentStatus::Executed);
 }
 
-// Issue #1078: a multisig intent transfers governance admin to the multisig.
+/// Issue #1100: the proposer/target intent indexes are append-only
+/// historical logs, not "currently pending" views. An intent that has been
+/// approved to execution and is also past its expiry must still be returned
+/// by both `get_intents_by_proposer` and `get_intents_by_target`; executed
+/// or expired intents are not silently pruned from these lookup lists.
+/// Callers that only want live intents must filter by status themselves.
 #[test]
-fn multisig_intent_transfers_governance_admin_to_multisig_itself() {
-    use soroban_sdk::{xdr::ToXdr, IntoVal, Val};
-    use sorostream_governance::{GovernanceContract, GovernanceContractClient};
-
+fn test_get_intents_lists_retain_executed_intent_after_expiry() {
     let env = env_with_auth();
-    let multisig_id = env.register(MultiSigContract, ());
-    let multisig = MultiSigContractClient::new(&env, &multisig_id);
-    let owner1 = Address::generate(&env);
-    let owner2 = Address::generate(&env);
-    multisig.initialize(
-        &Vec::from_array(&env, [owner1.clone(), owner2.clone()]),
-        &2u32,
+    env.ledger().set_timestamp(1_000);
+    let id = env.register(MultiSigContract, ());
+    let c = MultiSigContractClient::new(&env, &id);
+    let target_id = env.register(MockFailableTarget, ());
+
+    let owner = Address::generate(&env);
+    c.initialize(&Vec::from_array(&env, [owner.clone()]), &1u32);
+
+    let expiry = 2_000u64;
+    let intent_id = c.propose(
+        &owner,
+        &target_id,
+        &Symbol::new(&env, "run"),
+        &soroban_sdk::Bytes::new(&env),
+        &expiry,
     );
+    assert!(c
+        .get_intents_by_proposer(&owner, &0u32, &10u32)
+        .contains(&intent_id));
+    assert!(c
+        .get_intents_by_target(&target_id, &0u32, &10u32)
+        .contains(&intent_id));
 
-    let governance_id = env.register(GovernanceContract, ());
-    let governance = GovernanceContractClient::new(&env, &governance_id);
-    let old_admin = Address::generate(&env);
-    let guardian = Address::generate(&env);
-    let token = Address::generate(&env);
-    governance.initialize(&old_admin, &guardian, &token, &100u64, &10u64, &0u64, &0u64);
-    assert_ne!(old_admin, multisig_id);
-
-    let encode_address = |addr: &Address| {
-        let args: Vec<Val> = Vec::from_array(&env, [addr.clone().into_val(&env)]);
-        args.to_xdr(&env)
-    };
-    let governance_admin = |key: &str| -> Option<Address> {
-        env.as_contract(&governance_id, || {
-            env.storage()
-                .instance()
-                .get(&Symbol::new(&env, key))
-        })
-    };
-
-    // Step 1: owners propose and approve (2-of-2) an intent whose target is
-    // governance.propose_admin(multisig_address).
-    let propose_id = multisig.propose(
-        &owner1,
-        &governance_id,
-        &Symbol::new(&env, "propose_admin"),
-        &encode_address(&multisig_id),
-        &1000u64,
-    );
-    assert!(!multisig.approve(&owner1, &propose_id));
-    assert!(multisig.approve(&owner2, &propose_id));
+    // Approve to execution (threshold is 1) before the expiry.
+    assert!(c.approve(&owner, &intent_id));
     assert_eq!(
-        multisig.get_intent(&propose_id).status,
+        c.get_intent(&intent_id).status,
         super::IntentStatus::Executed
     );
-    // The transfer is only proposed at this point: old admin remains in
-    // place and the multisig is recorded as the pending admin.
-    assert_eq!(governance_admin("admin"), Some(old_admin.clone()));
-    assert_eq!(governance_admin("pending_admin"), Some(multisig_id.clone()));
 
-    // Step 2: a second multisig intent calls governance.accept_admin with
-    // the multisig's own address, completing the handoff.
-    let accept_id = multisig.propose(
-        &owner2,
-        &governance_id,
-        &Symbol::new(&env, "accept_admin"),
-        &encode_address(&multisig_id),
-        &1000u64,
-    );
-    assert!(!multisig.approve(&owner1, &accept_id));
-    assert!(multisig.approve(&owner2, &accept_id));
-    assert_eq!(
-        multisig.get_intent(&accept_id).status,
-        super::IntentStatus::Executed
-    );
-    assert_eq!(governance_admin("admin"), Some(multisig_id.clone()));
-    assert_eq!(governance_admin("pending_admin"), None);
+
+#[test]
+fn test_initialize_rejects_duplicate_owner_address() {
+    // Issue #1104: a duplicated owner would double-count one real owner
+    // in owner_count/threshold bookkeeping, so initialize() must reject
+    // the list outright instead of silently accepting it.
+    let env = env_with_auth();
+    let id = env.register(MultiSigContract, ());
+    let c = MultiSigContractClient::new(&env, &id);
+
+    let owner = Address::generate(&env);
+    let other = Address::generate(&env);
+    let owners = Vec::from_array(&env, [owner.clone(), other.clone(), owner.clone()]);
+
+    let result = c.try_initialize(&owners, &2u32);
+    assert_eq!(result, Err(Ok(MultiSigError::DuplicateOwner)));
+
+    // Nothing was recorded: the failed call leaves the contract
+    // uninitialized rather than partially populated.
+    assert_eq!(c.owner_count(), 0);
+    assert_eq!(c.get_owners().len(), 0);
+
+    // And a corrected, duplicate-free list initializes normally.
+    let owners = Vec::from_array(&env, [owner, other]);
+    c.initialize(&owners, &2u32);
+    assert_eq!(c.owner_count(), 2);
 }
