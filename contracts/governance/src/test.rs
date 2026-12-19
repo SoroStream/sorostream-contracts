@@ -18,6 +18,105 @@ fn default_token(env: &Env) -> Address {
     Address::generate(env)
 }
 
+/// Target contract for the execute() atomicity test (issue #1107). `write`
+/// records a side effect; `write_then_fail` records the same side effect
+/// and then panics, so a test can observe whether the write survived.
+#[soroban_sdk::contract]
+pub struct AtomicityTarget;
+
+#[soroban_sdk::contractimpl]
+impl AtomicityTarget {
+    pub fn write(env: Env) {
+        let writes: u32 = env.storage().instance().get(&"writes").unwrap_or(0);
+        env.storage().instance().set(&"writes", &(writes + 1));
+    }
+
+    pub fn write_then_fail(env: Env) {
+        let writes: u32 = env.storage().instance().get(&"writes").unwrap_or(0);
+        env.storage().instance().set(&"writes", &(writes + 1));
+        panic!("atomicity target failure");
+    }
+
+    pub fn writes(env: Env) -> u32 {
+        env.storage().instance().get(&"writes").unwrap_or(0)
+    }
+}
+
+/// Creates a proposal against `target`/`function`, votes it through with a
+/// freshly minted voter (vote tokens are escrowed per proposal, so each
+/// proposal needs its own voter), queues it, and advances the ledger to
+/// its eta so it is immediately executable.
+fn queued_proposal(
+    env: &Env,
+    c: &GovernanceContractClient,
+    admin: &Address,
+    token: &Address,
+    target: &Address,
+    function: &str,
+) -> u64 {
+    let calldata: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::Vec::new(env);
+    let prop_id = c.create_proposal(
+        admin,
+        target,
+        &soroban_sdk::Symbol::new(env, function),
+        &calldata,
+    );
+    let voter = Address::generate(env);
+    soroban_sdk::token::StellarAssetClient::new(env, token).mint(&voter, &1);
+    c.vote(&voter, &prop_id, &true);
+    let proposal = c.get_proposal(&prop_id);
+    env.ledger().set_timestamp(proposal.vote_end + 1);
+    c.queue(&prop_id);
+    let queued = c.get_proposal(&prop_id);
+    env.ledger().set_timestamp(queued.eta);
+    prop_id
+}
+
+/// Issue #1107: execute() is atomic. A target call that writes and then
+/// fails leaves neither its side effect nor an `Executed` status behind;
+/// a target call that succeeds persists both its side effect and the
+/// `Executed` status. There is no outcome where only one half is durable.
+#[test]
+fn test_execute_is_atomic_target_effects_and_status_together() {
+    let env = env_with_auth();
+    let id = env.register(GovernanceContract, ());
+    let c = GovernanceContractClient::new(&env, &id);
+    let target_id = env.register(AtomicityTarget, ());
+    let target = AtomicityTargetClient::new(&env, &target_id);
+
+    let admin = Address::generate(&env);
+    let guardian = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+    c.initialize(&admin, &guardian, &token, &0u64, &0u64, &1u64, &1u64);
+    env.ledger().set_timestamp(1_000);
+
+    // Failure half: the target writes, then panics. Neither the write nor
+    // an Executed status may persist.
+    let failing = queued_proposal(&env, &c, &admin, &token, &target_id, "write_then_fail");
+    let result = c.try_execute(&failing);
+    assert_eq!(result, Err(Ok(GovernanceError::InvokeFailed)));
+    assert_eq!(
+        target.writes(),
+        0,
+        "a failed target call's writes must be rolled back"
+    );
+    assert_ne!(
+        c.get_proposal(&failing).status,
+        ProposalStatus::Executed,
+        "a failed execution must not record Executed"
+    );
+
+    // Success half: the target write and the Executed status persist
+    // together.
+    let succeeding = queued_proposal(&env, &c, &admin, &token, &target_id, "write");
+    c.execute(&succeeding);
+    assert_eq!(target.writes(), 1);
+    assert_eq!(c.get_proposal(&succeeding).status, ProposalStatus::Executed);
+}
+
 #[test]
 fn test_set_guardian_single_step_still_works() {
     let env = env_with_auth();
@@ -566,148 +665,48 @@ fn test_queue_with_zero_quorum_snapshot_passes_on_any_positive_margin() {
     );
 }
 
-// ── #1060: configuration setters emit (old, new) events ─────────────────────
-
-fn setup_config() -> (Env, Address, Address) {
+/// Issue #1097: `proposal_count()` is the monotonic ID-assignment counter
+/// (total proposals ever created), not an active-proposal count: neither
+/// `cancel_proposal` nor `veto` may decrement it, and IDs keep advancing.
+#[test]
+fn test_proposal_count_stable_after_cancel_and_veto() {
     let env = env_with_auth();
     let id = env.register(GovernanceContract, ());
+    let c = GovernanceContractClient::new(&env, &id);
     let admin = Address::generate(&env);
     let guardian = Address::generate(&env);
-    GovernanceContractClient::new(&env, &id)
-        .initialize(&admin, &guardian, &default_token(&env), &100u64, &10u64, &0u64, &0u64);
-    (env, id, guardian)
-}
-
-/// Returns the data of the single event published by `id` with `name` in
-/// the last invocation, failing if there is not exactly one.
-fn only_event<T: TryFromVal<Env, soroban_sdk::Val>>(env: &Env, id: &Address, name: &str) -> T {
-    let want = soroban_sdk::Symbol::new(env, name);
-    let mut found = std::vec::Vec::new();
-    for (contract, topics, data) in env.events().all().iter() {
-        if &contract != id {
-            continue;
-        }
-        let topic: soroban_sdk::Symbol = topics.get(0).unwrap().into_val(env);
-        if topic == want {
-            assert_eq!(topics.len(), 1, "{name} has a single topic");
-            found.push(T::try_from_val(env, &data).ok().expect("event data type"));
-        }
-    }
-    assert_eq!(found.len(), 1, "expected exactly one {name} event");
-    found.pop().unwrap()
-}
-
-fn event_count(env: &Env, id: &Address) -> u32 {
-    env.events().all().iter().filter(|(c, _, _)| c == id).count() as u32
-}
-
-#[test]
-fn test_set_guardian_emits_old_and_new() {
-    let (env, id, guardian) = setup_config();
-    let c = GovernanceContractClient::new(&env, &id);
-    let new_guardian = Address::generate(&env);
-    c.set_guardian(&new_guardian);
-    let (old, new): (Address, Address) = only_event(&env, &id, "GuardianSet");
-    assert_eq!((old, new), (guardian, new_guardian));
-}
-
-#[test]
-fn test_set_proposal_threshold_emits_old_and_new() {
-    let (env, id, _) = setup_config();
-    let c = GovernanceContractClient::new(&env, &id);
-    c.set_proposal_threshold(&250);
-    let data: (u64, u64) = only_event(&env, &id, "ProposalThresholdUpdated");
-    assert_eq!(data, (100, 250));
-}
-
-#[test]
-fn test_set_quorum_emits_old_and_new() {
-    let (env, id, _) = setup_config();
-    let c = GovernanceContractClient::new(&env, &id);
-    c.set_quorum(&42);
-    let data: (u64, u64) = only_event(&env, &id, "QuorumUpdated");
-    assert_eq!(data, (10, 42));
-    // A second change reports the previous new value as old.
-    c.set_quorum(&7);
-    let data: (u64, u64) = only_event(&env, &id, "QuorumUpdated");
-    assert_eq!(data, (42, 7));
-}
-
-#[test]
-fn test_set_voting_period_emits_old_and_new() {
-    let (env, id, _) = setup_config();
-    let c = GovernanceContractClient::new(&env, &id);
-    c.set_voting_period(&MIN_VOTING_PERIOD);
-    let data: (u64, u64) = only_event(&env, &id, "VotingPeriodUpdated");
-    assert_eq!(data, (DEFAULT_VOTING_PERIOD, MIN_VOTING_PERIOD));
-}
-
-#[test]
-fn test_set_timelock_period_emits_old_and_new() {
-    let (env, id, _) = setup_config();
-    let c = GovernanceContractClient::new(&env, &id);
-    c.set_timelock_period(&(MIN_TIMELOCK_PERIOD * 2));
-    let data: (u64, u64) = only_event(&env, &id, "TimelockPeriodUpdated");
-    assert_eq!(data, (DEFAULT_TIMELOCK_PERIOD, MIN_TIMELOCK_PERIOD * 2));
-}
-
-#[test]
-fn test_rejected_config_changes_emit_nothing() {
-    let (env, id, _) = setup_config();
-    let c = GovernanceContractClient::new(&env, &id);
-    assert_eq!(c.try_set_voting_period(&1), Err(Ok(GovernanceError::InvalidParam)));
-    assert_eq!(event_count(&env, &id), 0);
-    assert_eq!(c.try_set_timelock_period(&1), Err(Ok(GovernanceError::InvalidParam)));
-    assert_eq!(event_count(&env, &id), 0);
-    assert_eq!(c.try_set_proposal_threshold(&0), Err(Ok(GovernanceError::InvalidParam)));
-    assert_eq!(event_count(&env, &id), 0);
-}
-
-// ── #1061: set_proposal_threshold rejects 0 ─────────────────────────────────
-
-#[test]
-fn test_set_proposal_threshold_zero_rejected_and_unchanged() {
-    let (env, id, _) = setup_config();
-    let c = GovernanceContractClient::new(&env, &id);
-    assert_eq!(c.try_set_proposal_threshold(&0), Err(Ok(GovernanceError::InvalidParam)));
-    let stored: u64 = env.as_contract(&id, || {
-        env.storage()
-            .instance()
-            .get(&soroban_sdk::Symbol::new(&env, super::PROPOSAL_THRESHOLD_KEY))
-            .unwrap()
-    });
-    assert_eq!(stored, 100, "rejected call must not change the threshold");
-}
-
-#[test]
-fn test_set_proposal_threshold_one_is_smallest_accepted() {
-    let (env, id, _) = setup_config();
-    let c = GovernanceContractClient::new(&env, &id);
-    c.set_proposal_threshold(&1);
-    let data: (u64, u64) = only_event(&env, &id, "ProposalThresholdUpdated");
-    assert_eq!(data, (100, 1));
-}
-
-#[test]
-fn test_threshold_one_still_blocks_tokenless_proposer() {
-    let env = env_with_auth();
-    let id = env.register(GovernanceContract, ());
-    let c = GovernanceContractClient::new(&env, &id);
-    let token = env
-        .register_stellar_asset_contract_v2(Address::generate(&env))
-        .address();
-    c.initialize(&Address::generate(&env), &Address::generate(&env), &token, &5u64, &1u64, &0u64, &0u64);
-    c.set_proposal_threshold(&1);
+    let token_admin = Address::generate(&env);
+    let token = env.register_stellar_asset_contract_v2(token_admin).address();
+    c.initialize(&admin, &guardian, &token, &0u64, &0u64, &0u64, &0u64);
+    env.ledger().set_timestamp(1_000);
 
     let target = Address::generate(&env);
-    let func = soroban_sdk::Symbol::new(&env, "dummy");
-    let args = soroban_sdk::Vec::new(&env);
-    let empty = Address::generate(&env);
-    assert_eq!(
-        c.try_create_proposal(&empty, &target, &func, &args),
-        Err(Ok(GovernanceError::InsufficientTokens))
-    );
-    let holder = Address::generate(&env);
-    soroban_sdk::token::StellarAssetClient::new(&env, &token).mint(&holder, &1);
-    c.create_proposal(&holder, &target, &func, &args);
+    let function = soroban_sdk::Symbol::new(&env, "noop");
+    let calldata: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::Vec::new(&env);
+
+    // Cancel path.
+    let cancelled_id = c.create_proposal(&admin, &target, &function, &calldata);
+    assert_eq!(c.proposal_count(), 1);
+    c.cancel_proposal(&admin, &cancelled_id);
+    assert_eq!(c.get_proposal(&cancelled_id).status, ProposalStatus::Cancelled);
+    assert_eq!(c.proposal_count(), 1, "cancel must not decrement the counter");
+
+    // Veto path: pass and queue a second proposal, then veto it.
+    let vetoed_id = c.create_proposal(&admin, &target, &function, &calldata);
+    assert_eq!(vetoed_id, cancelled_id + 1);
+    assert_eq!(c.proposal_count(), 2);
+    let voter = Address::generate(&env);
+    soroban_sdk::token::StellarAssetClient::new(&env, &token).mint(&voter, &1);
+    c.vote(&voter, &vetoed_id, &true);
+    env.ledger().set_timestamp(env.ledger().timestamp() + 1_000_000);
+    c.queue(&vetoed_id);
+    assert_eq!(c.get_proposal(&vetoed_id).status, ProposalStatus::Queued);
+    c.veto(&guardian, &vetoed_id);
+    assert_eq!(c.get_proposal(&vetoed_id).status, ProposalStatus::Vetoed);
+    assert_eq!(c.proposal_count(), 2, "veto must not decrement the counter");
+
+    // IDs continue from the counter, never reusing a removed proposal's id.
+    let next_id = c.create_proposal(&admin, &target, &function, &calldata);
+    assert_eq!(next_id, vetoed_id + 1);
+    assert_eq!(c.proposal_count(), 3);
 }

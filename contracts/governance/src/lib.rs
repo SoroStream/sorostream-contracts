@@ -11,21 +11,26 @@
 //! 5. The guardian may `veto` a queued proposal before it executes.
 //! A proposer may withdraw their proposal while it is still active.
 //!
-//! ## Configuration events (#1060)
+//! ## Voting power: read live, then escrowed (issue #1085)
 //!
-//! Every successful admin configuration change publishes an event whose data
-//! is `(old_value, new_value)`, so indexers can rebuild the parameter history:
+//! Token balances are **read live** — there is no snapshot at
+//! `create_proposal` time and no cached weight:
 //!
-//! | Setter                   | Topic                     | Data                         |
-//! |--------------------------|---------------------------|------------------------------|
-//! | `set_guardian`           | `GuardianSet`             | `(Address, Address)`         |
-//! | `set_proposal_threshold` | `ProposalThresholdUpdated`| `(u64, u64)`                 |
-//! | `set_quorum`             | `QuorumUpdated`           | `(u64, u64)`                 |
-//! | `set_voting_period`      | `VotingPeriodUpdated`     | `(u64, u64)` seconds         |
-//! | `set_timelock_period`    | `TimelockPeriodUpdated`   | `(u64, u64)` seconds         |
-//!
-//! Rejected calls publish nothing. The two-step guardian and admin transfers
-//! keep their existing `*TransferProposed` / `*TransferAccepted` events.
+//! * `create_proposal` calls the token's `balance(proposer)` at that moment
+//!   and compares it with `proposal_threshold`. Nothing is transferred or
+//!   locked; the proposer keeps their tokens.
+//! * `vote` calls `balance(voter)` at vote time, so tokens acquired after
+//!   the proposal was created (but before voting) **do** count toward that
+//!   voter's weight. The full live balance is then transferred into this
+//!   contract as escrow and recorded per `(proposal_id, voter)`; that
+//!   recorded amount is the vote weight and does not change afterwards.
+//! * Because escrow happens at `vote`, a voter cannot increase their
+//!   weight on a proposal they already voted on by acquiring more tokens:
+//!   `vote` rejects a second vote with `AlreadyVoted`, and the escrowed
+//!   tokens cannot be re-voted through another address. Newly acquired
+//!   tokens can still be voted on *other* active proposals.
+//! * `withdraw_vote_tokens` returns exactly the recorded escrowed amount
+//!   once the voting period has ended; it does not re-read the balance.
 
 #[cfg(test)]
 mod test;
@@ -205,9 +210,8 @@ impl GovernanceContract {
     ///
     /// * `token` — governance token used to check balances and vote weight.
     /// * `proposal_threshold` — minimum token balance required to create a proposal.
-    ///   Unlike [`set_proposal_threshold`], 0 is accepted here so existing
-    ///   deployment scripts keep working; it lets any address propose.
-    /// * `quorum` — minimum total votes (for + against) required for a proposal to pass.
+    /// * `quorum` — minimum total votes (for + against) required for a proposal to pass,
+    ///   as an absolute token amount (not a share of supply); see "Quorum basis".
     /// * `voting_period` — seconds the voting window stays open (0 = default 7 days, max 1 year).
     /// * `timelock_period` — seconds between queue and execution (0 = default 48 h, max 1 year).
     #[allow(clippy::too_many_arguments)]
@@ -246,6 +250,9 @@ impl GovernanceContract {
     /// Creates a new governance proposal.
     ///
     /// The proposer must hold at least `proposal_threshold` tokens.
+    /// The balance is read live from the token contract at this moment;
+    /// no tokens are escrowed and no balance snapshot is taken for voting
+    /// (see the crate-level "Voting power" section, issue #1085).
     /// `calldata` must contain the XDR encoding of the target's `Vec<Val>` arguments,
     /// or be empty for a target function with no arguments.
     pub fn create_proposal(
@@ -402,6 +409,10 @@ impl GovernanceContract {
     }
 
     /// Returns escrowed voting tokens after the proposal's voting period ends.
+    ///
+    /// The amount returned is the balance recorded when `vote` escrowed the
+    /// voter's tokens for this proposal — it is not re-read live from the
+    /// token contract (see the crate-level "Voting power" section, #1085).
     pub fn withdraw_vote_tokens(
         env: Env,
         voter: Address,
@@ -496,6 +507,27 @@ impl GovernanceContract {
     /// `Result<_, StreamError>` (as the main stream contract's entry points do)
     /// fails the `T::Error` conversion and is treated as a failed execution
     /// (`ProposalStatus::Failed`) rather than a successful one.
+    /// ## Atomicity (issue #1107)
+    ///
+    /// Soroban transactions are all-or-nothing: every storage write made by
+    /// an invocation — including writes made by contracts it calls — either
+    /// commits together when the top-level invocation succeeds, or is
+    /// discarded together when it fails. Applied here, `execute` can never
+    /// persist the target call's side effects without also persisting the
+    /// `Executed` status write (which happens in this same invocation,
+    /// after the target call returns `Ok`), and a failing target call
+    /// leaves neither its own partial writes nor an `Executed` status
+    /// behind. There is no interleaving in which one half is durable and
+    /// the other is not.
+    ///
+    /// The corollary, learned from the earlier `queue()` bug, is a logic
+    /// rule rather than a platform gap: code must never return `Err` while
+    /// expecting writes made earlier in the same invocation to survive.
+    /// That is why the failure branch below records `Failed` for the
+    /// test harness / retry bookkeeping but callers must not rely on a
+    /// status write surviving a top-level error return; retryability does
+    /// not depend on it, since a proposal that never reached `Executed`
+    /// remains executable.
     pub fn execute(env: Env, proposal_id: u64) -> Result<(), GovernanceError> {
         let mut proposal = load_proposal(&env, proposal_id)
             .ok_or(GovernanceError::ProposalNotFound)?;
@@ -679,6 +711,11 @@ impl GovernanceContract {
     }
 
     /// Updates the quorum. Only admin may call this.
+    ///
+    /// `quorum` is an absolute token amount, not a share of supply. The new
+    /// value applies only to proposals created after this call; open proposals
+    /// keep the quorum snapshotted at their `create_proposal` (see "Quorum
+    /// basis" in the module docs).
     pub fn set_quorum(env: Env, quorum: u64) -> Result<(), GovernanceError> {
         check_admin(&env);
         let old = get_u64(&env, QUORUM_KEY, 0);
