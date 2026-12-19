@@ -74,6 +74,9 @@ pub use roles::{AdminRole, RoleHolders};
 // longer accepts. Wiring it in without a full rewrite does not compile; see
 // TEST_MODULES.md.
 #[cfg(test)] mod testnet_integration_tests;
+#[cfg(test)] mod issue_tag_empty_string_tests;        // empty-string tag vs None-cleared: no collision
+#[cfg(test)] mod issue_pause_resume_exact_endtime_tests; // resume end_time exact across N cycles
+#[cfg(test)] mod issue_mark_expired_active_index_tests;  // both active views consistent after mark_expired
 
 use soroban_sdk::{
     contract, contractimpl, token, Address, Bytes, BytesN, Env, String, Vec, Symbol, IntoVal,
