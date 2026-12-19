@@ -124,6 +124,14 @@ pub fn get_stream(env: &Env, stream_id: u64) -> Stream {
         .expect("stream not found")
 }
 
+/// Returns the stream with the given ID, or `None` if it does not exist.
+///
+/// Unlike [`get_stream`], this never panics, allowing callers to return a
+/// typed error such as `StreamingError::StreamNotFound`.
+pub fn try_get_stream(env: &Env, stream_id: u64) -> Option<Stream> {
+    env.storage().persistent().get(&DataKey::Stream(stream_id))
+}
+
 // ── Proposal helpers ──────────────────────────────────────────────────────────
 
 pub fn next_proposal_id(env: &Env) -> u64 {
