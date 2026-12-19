@@ -66,6 +66,7 @@ pub use roles::{AdminRole, RoleHolders};
 #[cfg(test)] mod issue_624_tests;
 #[cfg(test)] mod issue_647_tests;
 #[cfg(test)] mod issue_763_tests;
+#[cfg(test)] mod issue_1082_tests;
 #[cfg(test)] mod proptest_tests; // Restored property coverage for issue #806.
 // test.rs is intentionally left dormant (not wired): its 254 create_stream
 // call sites predate the CreateStreamParams struct refactor and use a

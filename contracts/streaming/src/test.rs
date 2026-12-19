@@ -760,6 +760,22 @@ fn test_reputation_starts_at_zero() {
 }
 
 #[test]
+fn test_get_reputation_unrecognized_address_returns_zero() {
+    // Zero-state baseline: an address that has never created a stream,
+    // triggered a renewal, or caused a cancellation has no entry in
+    // instance storage. `storage::get_reputation` returns `unwrap_or(0u64)`
+    // for a missing key, so the public entrypoint must surface exactly 0.
+    let t = TestEnv::new();
+    let client = t.client();
+    let stranger = Address::generate(&t.env);
+    assert_eq!(
+        client.get_reputation(&stranger),
+        0u64,
+        "get_reputation must return 0 for an address with no storage entry",
+    );
+}
+
+#[test]
 fn test_reputation_increments_on_renewal() {
     let t = TestEnv::new();
     let client = t.client();
@@ -956,6 +972,69 @@ fn test_reputation_does_not_underflow() {
 
     // Reputation should remain at 0 (saturating subtraction)
     assert_eq!(client.get_reputation(&t.sender), 0);
+}
+
+// ── #1051: decrement_reputation saturates at 0 ───────────────────────────────
+
+/// Calls `storage::decrement_reputation` directly (inside the contract's
+/// storage context) on an address that has never earned reputation.
+#[test]
+fn test_decrement_reputation_at_zero_stays_zero() {
+    let t = TestEnv::new();
+    let fresh = Address::generate(&t.env);
+
+    t.env.as_contract(&t.contract, || {
+        assert_eq!(storage::get_reputation(&t.env, &fresh), 0);
+        storage::decrement_reputation(&t.env, &fresh);
+        assert_eq!(storage::get_reputation(&t.env, &fresh), 0, "0 - 1 must saturate to 0");
+
+        // Repeated decrements never wrap to u64::MAX.
+        for _ in 0..5 {
+            storage::decrement_reputation(&t.env, &fresh);
+        }
+        assert_eq!(storage::get_reputation(&t.env, &fresh), 0);
+    });
+    assert_eq!(t.client().get_reputation(&fresh), 0);
+}
+
+#[test]
+fn test_decrement_reputation_from_one_reaches_zero_then_saturates() {
+    let t = TestEnv::new();
+    let addr = Address::generate(&t.env);
+    let other = Address::generate(&t.env);
+
+    t.env.as_contract(&t.contract, || {
+        storage::increment_reputation(&t.env, &addr);
+        storage::increment_reputation(&t.env, &other);
+        storage::decrement_reputation(&t.env, &addr);
+        assert_eq!(storage::get_reputation(&t.env, &addr), 0);
+        storage::decrement_reputation(&t.env, &addr);
+        assert_eq!(storage::get_reputation(&t.env, &addr), 0);
+        // Other addresses are untouched.
+        assert_eq!(storage::get_reputation(&t.env, &other), 1);
+    });
+}
+
+/// End to end: the first and only action of a sender is cancelling a stream
+/// it never renewed; its reputation stays 0 and a later renewal counts from 0.
+#[test]
+fn test_cancel_with_zero_reputation_then_renewal_counts_from_zero() {
+    let t = TestEnv::new();
+    let client = t.client();
+    let start = t.now();
+    let cancelled = client.create_stream(
+        &t.sender, &t.recipient, &t.token, &1_000_i128, &start, &(start + 1_000), &false,
+    );
+    client.cancel(&cancelled);
+    assert_eq!(client.get_reputation(&t.sender), 0);
+
+    let renewing = client.create_stream(
+        &t.sender, &t.recipient, &t.token, &1_000_i128, &start, &(start + 1_000), &true,
+    );
+    t.set_time(start + 1_000);
+    t.approve_renewals(&t.sender, 1_000);
+    client.renew(&renewing);
+    assert_eq!(client.get_reputation(&t.sender), 1, "no hidden debt from the earlier cancel");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1346,4 +1425,72 @@ fn test_reputation_not_credited_for_cancelled_one_shot_stream() {
     t.set_time(start + 500);
     client.cancel(&stream_id);
     assert_eq!(client.get_reputation(&t.sender), 0);
+}
+
+/// Issue #1095: `propose_stream` derives `expiry_ledger` as
+/// `env.ledger().sequence() + approval_window_ledgers`, so a zero window is
+/// the already-expired-at-creation case. It must be rejected outright --
+/// no proposal stored and no deposit escrowed -- rather than silently
+/// creating an immediately-expired, unusable proposal.
+#[test]
+fn test_propose_stream_rejects_already_expired_expiry() {
+    let t = TestEnv::new();
+    let bal_before = t.token_client().balance(&t.sender);
+
+    let result = t.client().try_propose_stream(
+        &t.sender,
+        &t.recipient,
+        &t.token,
+        &1_000_i128,
+        &1_000_u64,
+        &false,
+        &t.recipient,
+        &0_u32, // expiry_ledger == current sequence: already expired
+    );
+    assert!(result.is_err(), "zero approval window must be rejected");
+    assert_eq!(
+        t.token_client().balance(&t.sender),
+        bal_before,
+        "rejected proposal must not escrow the deposit"
+    );
+    // Nothing was stored under the first proposal id.
+    assert!(t.client().try_get_proposal(&0_u64).is_err());
+}
+
+/// Issue #1096: a stream activated via `approve_proposal` has no
+/// pre-approved renewal allowance (the proposal only escrowed the initial
+/// deposit), so `renew()` must fail without a sender allowance exactly as
+/// it does for a `create_stream` stream.
+#[test]
+fn test_renew_after_approve_proposal_fails_without_allowance() {
+    let t = TestEnv::new();
+    let proposal_id = t.client().propose_stream(
+        &t.sender,
+        &t.recipient,
+        &t.token,
+        &1_000_i128,
+        &1_000_u64,
+        &true, // auto_renew
+        &t.recipient,
+        &100_u32,
+    );
+    let stream_id = t.client().approve_proposal(&proposal_id);
+    let stream = t.client().get_stream(&stream_id);
+    assert!(stream.auto_renew);
+
+    // The proposal never accounted for a renewal allowance: revoke the
+    // blanket allowance TestEnv grants so none remains.
+    t.token_client()
+        .approve(&t.sender, &t.contract, &0, &(t.seq() + 1_000));
+
+    t.set_time(stream.end_time);
+    assert!(
+        t.client().try_renew(&stream_id).is_err(),
+        "renewal without sender allowance must fail"
+    );
+    // The failed renewal left the stream untouched.
+    let after = t.client().get_stream(&stream_id);
+    assert_eq!(after.start_time, stream.start_time);
+    assert_eq!(after.end_time, stream.end_time);
+    assert_eq!(after.claimed, 0);
 }

@@ -446,3 +446,53 @@ fn test_batch_withdraw_rejects_oversized_batch() {
         "batch of 51 should be rejected with BatchSizeTooLarge"
     );
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Issue #1077: does the stream fee path call treasury.deposit()?
+//
+// Finding pinned by this test: NO. Withdrawal/protocol fees accumulate in
+// the stream contract's own fee reserve and sweep_fees() token-transfers
+// them to the configured fee recipient. Even when that recipient is the
+// treasury contract itself, treasury.deposit() is never invoked, so the
+// treasury's internal per-token accounting balance (get_balance) stays at
+// zero while the tokens sit at the treasury address. The treasury split /
+// distribute design is therefore aspirational for stream fees until an
+// operator manually calls deposit() to credit the accounting balance
+// (demonstrated at the end of this test).
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn test_stream_fee_sweep_does_not_call_treasury_deposit() {
+    let t = setup();
+    let c = client(&t);
+
+    let treasury_id = t.env.register(sorostream_treasury::TreasuryContract, ());
+    let treasury = sorostream_treasury::TreasuryContractClient::new(&t.env, &treasury_id);
+    treasury.initialize(&t.admin);
+
+    c.set_protocol_fee(&1000u32); // 10%
+    c.set_fee_recipient(&treasury_id);
+
+    let stream_id = c.create_stream(
+        &t.sender, &t.recipient, &t.token_id, &1_000_000, &1000, &0, &0u64, &false, &0u64,
+        &default_options(),
+    );
+    t.env.ledger().set_timestamp(1_000 + 1000);
+    c.withdraw(&stream_id, &t.recipient);
+    assert_eq!(c.get_fees_collected(&t.token_id), 100_000);
+
+    c.sweep_fees(&t.token_id);
+
+    // Tokens physically arrived at the treasury contract address...
+    assert_eq!(
+        TokenClient::new(&t.env, &t.token_id).balance(&treasury_id),
+        100_000
+    );
+    // ...but deposit() was never called, so the treasury's internal
+    // accounting balance does not reflect them.
+    assert_eq!(treasury.get_balance(&t.token_id), 0);
+
+    // Only a direct, manual deposit() credits the accounting balance.
+    treasury.deposit(&t.token_id, &100_000);
+    assert_eq!(treasury.get_balance(&t.token_id), 100_000);
+}
