@@ -18,6 +18,8 @@ mod types;
 
 #[cfg(test)]
 mod test;
+#[cfg(test)]
+mod test_renew_third_party; // renew() callable by unrelated third address via sender allowance
 
 pub use types::{DataKey, Stream, StreamProposal};
 
