@@ -795,14 +795,37 @@ mod test {
         assert_eq!(result, Err(Ok(TreasuryError::LpPoolNotConfigured)));
     }
 
+    /// Issue #1108: a `treasury_bps` above 10_000 (over 100%) must be
+    /// explicitly rejected rather than silently accepted and later causing
+    /// an underflow / nonsensical split in `distribute`. The previously
+    /// configured split must survive each rejected call unchanged, and the
+    /// 10_000 boundary itself remains valid.
     #[test]
     fn test_set_treasury_split_returns_typed_error() {
         let t = setup();
         let c = TreasuryContractClient::new(&t.env, &t.treasury_id);
         c.initialize(&t.admin);
 
-        let result = c.try_set_treasury_split(&10_001);
-        assert_eq!(result, Err(Ok(TreasuryError::InvalidTreasurySplit)));
+        c.set_treasury_split(&2_500);
+        assert_eq!(c.get_treasury_split(), 2_500);
+
+        for invalid in [10_001u32, 20_000, u32::MAX] {
+            let result = c.try_set_treasury_split(&invalid);
+            assert_eq!(
+                result,
+                Err(Ok(TreasuryError::InvalidTreasurySplit)),
+                "treasury_bps={invalid} must be rejected"
+            );
+            assert_eq!(
+                c.get_treasury_split(),
+                2_500,
+                "rejected treasury_bps={invalid} must not change the split"
+            );
+        }
+
+        // Exactly 100% is the valid upper boundary.
+        c.set_treasury_split(&10_000);
+        assert_eq!(c.get_treasury_split(), 10_000);
     }
 
     #[test]
@@ -1029,5 +1052,108 @@ mod test {
         assert_ne!(c.get_lp_pool(), Some(old_pool));
         assert_eq!(c.get_balance(&t.token_id), 0);
         assert_eq!(token.balance(&t.treasury_id), 0);
+    }
+
+    // ── #1086: withdraw_all on a never-deposited token ────────────────────
+
+    #[test]
+    fn test_withdraw_all_never_deposited_token_returns_ok_zero() {
+        let t = setup();
+        let c = TreasuryContractClient::new(&t.env, &t.treasury_id);
+        c.initialize(&t.admin);
+
+        // A token address the treasury has never seen a deposit for: its
+        // recorded balance is exactly 0, which is a legitimate
+        // "nothing to withdraw" state, not a failure condition.
+        let never_deposited = Address::generate(&t.env);
+        assert_eq!(c.get_balance(&never_deposited), 0);
+
+        // The exact i128 amount withdrawn is reported as Ok(0).
+        assert_eq!(c.try_withdraw_all(&never_deposited, &t.user), Ok(Ok(0)));
+
+        // No transfer happened and no withdrawal event was emitted.
+        assert_eq!(c.get_balance(&never_deposited), 0);
+        assert_eq!(TokenClient::new(&t.env, &t.token_id).balance(&t.user), 0);
+        assert!(withdrawal_events(&t.env).is_empty());
+
+        // Repeating the call stays a successful no-op rather than turning
+        // into an error once the (still zero) balance has been "withdrawn".
+        assert_eq!(c.try_withdraw_all(&never_deposited, &t.user), Ok(Ok(0)));
+    }
+
+    // ── #1087: set_treasury_split and set_lp_pool in the same transaction ─
+
+    #[test]
+    fn test_set_treasury_split_and_set_lp_pool_same_transaction_both_orders() {
+        let t = setup();
+        let c = TreasuryContractClient::new(&t.env, &t.treasury_id);
+        c.initialize(&t.admin);
+
+        // Split first, then LP pool, back to back: both values persist.
+        let first_pool = Address::generate(&t.env);
+        c.set_treasury_split(&7_000u32);
+        c.set_lp_pool(&first_pool);
+        assert_eq!(c.get_treasury_split(), 7_000);
+        assert_eq!(c.get_lp_pool(), Some(first_pool.clone()));
+
+        // Reverse order: reconfiguring the LP pool must not reset or
+        // otherwise disturb the stored split...
+        let second_pool = Address::generate(&t.env);
+        c.set_lp_pool(&second_pool);
+        assert_eq!(c.get_treasury_split(), 7_000);
+        assert_eq!(c.get_lp_pool(), Some(second_pool.clone()));
+
+        // ...and reconfiguring the split must not disturb the stored pool.
+        // The two settings live in independent storage slots.
+        c.set_treasury_split(&2_500u32);
+        assert_eq!(c.get_treasury_split(), 2_500);
+        assert_eq!(c.get_lp_pool(), Some(second_pool));
+    }
+
+    // ── #1088: get_lp_pool None, never configured vs explicitly cleared ───
+
+    #[test]
+    fn test_get_lp_pool_none_never_configured_and_after_clear_behave_the_same() {
+        let t = setup();
+        let c = TreasuryContractClient::new(&t.env, &t.treasury_id);
+        c.initialize(&t.admin);
+        // A split that sends half to the LP pool, so distribute() actually
+        // depends on whether a pool is configured.
+        c.set_treasury_split(&5_000u32);
+        StellarAssetClient::new(&t.env, &t.token_id).mint(&t.treasury_id, &10_000);
+        c.deposit(&t.token_id, &10_000);
+
+        // Path 1: set_lp_pool has never been called.
+        assert_eq!(c.get_lp_pool(), None);
+        assert_eq!(
+            c.try_distribute(&t.token_id, &t.user),
+            Err(Ok(TreasuryError::LpPoolNotConfigured))
+        );
+        assert_eq!(c.get_balance(&t.token_id), 10_000);
+
+        // Configure a pool, then explicitly clear it.
+        let pool = Address::generate(&t.env);
+        c.set_lp_pool(&pool);
+        assert_eq!(c.get_lp_pool(), Some(pool));
+        c.clear_lp_pool();
+
+        // Path 2: explicitly cleared. The observable state is the same
+        // Ok(None), and distribute() behaves identically — no stale flag
+        // distinguishes the two None-producing paths.
+        assert_eq!(c.get_lp_pool(), None);
+        assert_eq!(
+            c.try_distribute(&t.token_id, &t.user),
+            Err(Ok(TreasuryError::LpPoolNotConfigured))
+        );
+        assert_eq!(c.get_balance(&t.token_id), 10_000);
+
+        // Clearing an already-absent pool also succeeds and changes nothing.
+        c.clear_lp_pool();
+        assert_eq!(c.get_lp_pool(), None);
+        assert_eq!(
+            c.try_distribute(&t.token_id, &t.user),
+            Err(Ok(TreasuryError::LpPoolNotConfigured))
+        );
+        assert_eq!(c.get_balance(&t.token_id), 10_000);
     }
 }
