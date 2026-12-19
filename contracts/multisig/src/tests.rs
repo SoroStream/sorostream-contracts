@@ -201,6 +201,40 @@ fn sequential_removals_keep_owner_slots_consistent() {
     assert_eq!(client.owner_count(), 3);
 }
 
+// ── #1046: swap-and-pop compaction in remove_owner_storage ─────────────────
+
+#[test]
+fn removing_non_last_owner_compacts_slots_without_changing_behavior() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(MultiSigContract, ());
+    let client = MultiSigContractClient::new(&env, &contract_id);
+
+    let a = Address::generate(&env);
+    let b = Address::generate(&env);
+    let c = Address::generate(&env);
+    let d = Address::generate(&env);
+    client.initialize(&vec![&env, a.clone(), b.clone(), c.clone(), d.clone()], &2);
+
+    // Remove a non-last owner (slot 1). The last owner (`d`) is read from
+    // its slot and swapped into the vacated slot.
+    client.remove_owner(&b);
+
+    assert_eq!(client.get_owners(), vec![&env, a.clone(), d.clone(), c.clone()]);
+    assert_eq!(client.owner_count(), 3);
+    assert!(!client.is_owner(&b));
+    assert!(client.is_owner(&a));
+    assert!(client.is_owner(&c));
+    assert!(client.is_owner(&d));
+
+    // The moved owner is still a fully functional owner: it can be removed
+    // and the remaining slots stay dense.
+    client.remove_owner(&d);
+    assert_eq!(client.get_owners(), vec![&env, a.clone(), c.clone()]);
+    assert_eq!(client.owner_count(), 2);
+    assert!(!client.is_owner(&d));
+}
+
 // ── #940: a self-targeting `add_owner` intent through propose() + approve() ─
 
 #[test]
