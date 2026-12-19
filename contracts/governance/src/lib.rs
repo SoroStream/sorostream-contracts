@@ -34,6 +34,8 @@
 
 #[cfg(test)]
 mod test;
+#[cfg(test)]
+mod cost_bench;
 
 use soroban_sdk::{
     contract, contractimpl, contracterror, contracttype, token, Address, Bytes, Env, Symbol, Val,
@@ -651,7 +653,10 @@ impl GovernanceContract {
     /// [`accept_guardian`] so the new address must confirm the handoff.
     pub fn set_guardian(env: Env, new_guardian: Address) -> Result<(), GovernanceError> {
         check_admin(&env);
-        env.storage().instance().set(&Symbol::new(&env, GUARDIAN_KEY), &new_guardian);
+        let key = Symbol::new(&env, GUARDIAN_KEY);
+        let old: Address = env.storage().instance().get(&key).ok_or(GovernanceError::NotInitialized)?;
+        env.storage().instance().set(&key, &new_guardian);
+        env.events().publish((Symbol::new(&env, "GuardianSet"),), (old, new_guardian));
         Ok(())
     }
 
@@ -690,9 +695,18 @@ impl GovernanceContract {
     }
 
     /// Updates the proposal threshold. Only admin may call this.
+    ///
+    /// `threshold` must be at least 1 (#1061): a threshold of 0 would let any
+    /// address, including one holding no tokens, create proposals, so it is
+    /// rejected as a misconfiguration with `InvalidParam`.
     pub fn set_proposal_threshold(env: Env, threshold: u64) -> Result<(), GovernanceError> {
         check_admin(&env);
+        if threshold == 0 {
+            return Err(GovernanceError::InvalidParam);
+        }
+        let old = get_u64(&env, PROPOSAL_THRESHOLD_KEY, 0);
         env.storage().instance().set(&Symbol::new(&env, PROPOSAL_THRESHOLD_KEY), &threshold);
+        env.events().publish((Symbol::new(&env, "ProposalThresholdUpdated"),), (old, threshold));
         Ok(())
     }
 
@@ -704,7 +718,9 @@ impl GovernanceContract {
     /// basis" in the module docs).
     pub fn set_quorum(env: Env, quorum: u64) -> Result<(), GovernanceError> {
         check_admin(&env);
+        let old = get_u64(&env, QUORUM_KEY, 0);
         env.storage().instance().set(&Symbol::new(&env, QUORUM_KEY), &quorum);
+        env.events().publish((Symbol::new(&env, "QuorumUpdated"),), (old, quorum));
         Ok(())
     }
 
@@ -717,7 +733,9 @@ impl GovernanceContract {
         if seconds < MIN_VOTING_PERIOD || seconds > MAX_GOVERNANCE_PERIOD {
             return Err(GovernanceError::InvalidParam);
         }
+        let old = get_u64(&env, VOTING_PERIOD_KEY, DEFAULT_VOTING_PERIOD);
         env.storage().instance().set(&Symbol::new(&env, VOTING_PERIOD_KEY), &seconds);
+        env.events().publish((Symbol::new(&env, "VotingPeriodUpdated"),), (old, seconds));
         Ok(())
     }
 
@@ -730,7 +748,9 @@ impl GovernanceContract {
         if seconds < MIN_TIMELOCK_PERIOD || seconds > MAX_GOVERNANCE_PERIOD {
             return Err(GovernanceError::InvalidParam);
         }
+        let old = get_u64(&env, TIMELOCK_PERIOD_KEY, DEFAULT_TIMELOCK_PERIOD);
         env.storage().instance().set(&Symbol::new(&env, TIMELOCK_PERIOD_KEY), &seconds);
+        env.events().publish((Symbol::new(&env, "TimelockPeriodUpdated"),), (old, seconds));
         Ok(())
     }
 
