@@ -504,6 +504,27 @@ impl GovernanceContract {
     /// `Result<_, StreamError>` (as the main stream contract's entry points do)
     /// fails the `T::Error` conversion and is treated as a failed execution
     /// (`ProposalStatus::Failed`) rather than a successful one.
+    /// ## Atomicity (issue #1107)
+    ///
+    /// Soroban transactions are all-or-nothing: every storage write made by
+    /// an invocation — including writes made by contracts it calls — either
+    /// commits together when the top-level invocation succeeds, or is
+    /// discarded together when it fails. Applied here, `execute` can never
+    /// persist the target call's side effects without also persisting the
+    /// `Executed` status write (which happens in this same invocation,
+    /// after the target call returns `Ok`), and a failing target call
+    /// leaves neither its own partial writes nor an `Executed` status
+    /// behind. There is no interleaving in which one half is durable and
+    /// the other is not.
+    ///
+    /// The corollary, learned from the earlier `queue()` bug, is a logic
+    /// rule rather than a platform gap: code must never return `Err` while
+    /// expecting writes made earlier in the same invocation to survive.
+    /// That is why the failure branch below records `Failed` for the
+    /// test harness / retry bookkeeping but callers must not rely on a
+    /// status write surviving a top-level error return; retryability does
+    /// not depend on it, since a proposal that never reached `Executed`
+    /// remains executable.
     pub fn execute(env: Env, proposal_id: u64) -> Result<(), GovernanceError> {
         let mut proposal = load_proposal(&env, proposal_id)
             .ok_or(GovernanceError::ProposalNotFound)?;

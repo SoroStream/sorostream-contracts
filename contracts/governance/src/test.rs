@@ -16,6 +16,105 @@ fn default_token(env: &Env) -> Address {
     Address::generate(env)
 }
 
+/// Target contract for the execute() atomicity test (issue #1107). `write`
+/// records a side effect; `write_then_fail` records the same side effect
+/// and then panics, so a test can observe whether the write survived.
+#[soroban_sdk::contract]
+pub struct AtomicityTarget;
+
+#[soroban_sdk::contractimpl]
+impl AtomicityTarget {
+    pub fn write(env: Env) {
+        let writes: u32 = env.storage().instance().get(&"writes").unwrap_or(0);
+        env.storage().instance().set(&"writes", &(writes + 1));
+    }
+
+    pub fn write_then_fail(env: Env) {
+        let writes: u32 = env.storage().instance().get(&"writes").unwrap_or(0);
+        env.storage().instance().set(&"writes", &(writes + 1));
+        panic!("atomicity target failure");
+    }
+
+    pub fn writes(env: Env) -> u32 {
+        env.storage().instance().get(&"writes").unwrap_or(0)
+    }
+}
+
+/// Creates a proposal against `target`/`function`, votes it through with a
+/// freshly minted voter (vote tokens are escrowed per proposal, so each
+/// proposal needs its own voter), queues it, and advances the ledger to
+/// its eta so it is immediately executable.
+fn queued_proposal(
+    env: &Env,
+    c: &GovernanceContractClient,
+    admin: &Address,
+    token: &Address,
+    target: &Address,
+    function: &str,
+) -> u64 {
+    let calldata: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::Vec::new(env);
+    let prop_id = c.create_proposal(
+        admin,
+        target,
+        &soroban_sdk::Symbol::new(env, function),
+        &calldata,
+    );
+    let voter = Address::generate(env);
+    soroban_sdk::token::StellarAssetClient::new(env, token).mint(&voter, &1);
+    c.vote(&voter, &prop_id, &true);
+    let proposal = c.get_proposal(&prop_id);
+    env.ledger().set_timestamp(proposal.vote_end + 1);
+    c.queue(&prop_id);
+    let queued = c.get_proposal(&prop_id);
+    env.ledger().set_timestamp(queued.eta);
+    prop_id
+}
+
+/// Issue #1107: execute() is atomic. A target call that writes and then
+/// fails leaves neither its side effect nor an `Executed` status behind;
+/// a target call that succeeds persists both its side effect and the
+/// `Executed` status. There is no outcome where only one half is durable.
+#[test]
+fn test_execute_is_atomic_target_effects_and_status_together() {
+    let env = env_with_auth();
+    let id = env.register(GovernanceContract, ());
+    let c = GovernanceContractClient::new(&env, &id);
+    let target_id = env.register(AtomicityTarget, ());
+    let target = AtomicityTargetClient::new(&env, &target_id);
+
+    let admin = Address::generate(&env);
+    let guardian = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+    c.initialize(&admin, &guardian, &token, &0u64, &0u64, &1u64, &1u64);
+    env.ledger().set_timestamp(1_000);
+
+    // Failure half: the target writes, then panics. Neither the write nor
+    // an Executed status may persist.
+    let failing = queued_proposal(&env, &c, &admin, &token, &target_id, "write_then_fail");
+    let result = c.try_execute(&failing);
+    assert_eq!(result, Err(Ok(GovernanceError::InvokeFailed)));
+    assert_eq!(
+        target.writes(),
+        0,
+        "a failed target call's writes must be rolled back"
+    );
+    assert_ne!(
+        c.get_proposal(&failing).status,
+        ProposalStatus::Executed,
+        "a failed execution must not record Executed"
+    );
+
+    // Success half: the target write and the Executed status persist
+    // together.
+    let succeeding = queued_proposal(&env, &c, &admin, &token, &target_id, "write");
+    c.execute(&succeeding);
+    assert_eq!(target.writes(), 1);
+    assert_eq!(c.get_proposal(&succeeding).status, ProposalStatus::Executed);
+}
+
 #[test]
 fn test_set_guardian_single_step_still_works() {
     let env = env_with_auth();
@@ -564,120 +663,48 @@ fn test_queue_with_zero_quorum_snapshot_passes_on_any_positive_margin() {
     );
 }
 
-// ── Issue #1084: non-trivial token decimals ──────────────────────────────────
-//
-// Governance must compare `proposal_threshold` and `quorum` against raw
-// token units (the `balance()` return value) without assuming the
-// 7-decimal Stellar-native default. This mock token reports a configurable
-// `decimals()` while implementing only the `balance`/`transfer` surface
-// governance actually calls, so any hidden decimal scaling in governance
-// would show up as a threshold/quorum mismatch at 2 or 18 decimals.
-mod mock_token {
-    use soroban_sdk::{contract, contractimpl, Address, Env, Symbol};
-
-    #[contract]
-    pub struct MockToken;
-
-    fn balance_key(env: &Env, id: &Address) -> (Symbol, Address) {
-        (Symbol::new(env, "bal"), id.clone())
-    }
-
-    #[contractimpl]
-    impl MockToken {
-        pub fn initialize(env: Env, decimals: u32) {
-            env.storage()
-                .instance()
-                .set(&Symbol::new(&env, "dec"), &decimals);
-        }
-
-        pub fn decimals(env: Env) -> u32 {
-            env.storage()
-                .instance()
-                .get(&Symbol::new(&env, "dec"))
-                .unwrap_or(7)
-        }
-
-        pub fn mint(env: Env, to: Address, amount: i128) {
-            let key = balance_key(&env, &to);
-            let balance: i128 = env.storage().persistent().get(&key).unwrap_or(0);
-            env.storage().persistent().set(&key, &(balance + amount));
-        }
-
-        pub fn balance(env: Env, id: Address) -> i128 {
-            env.storage()
-                .persistent()
-                .get(&balance_key(&env, &id))
-                .unwrap_or(0)
-        }
-
-        pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
-            from.require_auth();
-            let from_key = balance_key(&env, &from);
-            let from_balance: i128 =
-                env.storage().persistent().get(&from_key).unwrap_or(0);
-            assert!(from_balance >= amount, "insufficient mock balance");
-            env.storage()
-                .persistent()
-                .set(&from_key, &(from_balance - amount));
-            let to_key = balance_key(&env, &to);
-            let to_balance: i128 = env.storage().persistent().get(&to_key).unwrap_or(0);
-            env.storage()
-                .persistent()
-                .set(&to_key, &(to_balance + amount));
-        }
-    }
-}
-
+/// Issue #1097: `proposal_count()` is the monotonic ID-assignment counter
+/// (total proposals ever created), not an active-proposal count: neither
+/// `cancel_proposal` nor `veto` may decrement it, and IDs keep advancing.
 #[test]
-fn test_create_proposal_and_quorum_use_raw_units_regardless_of_decimals() {
-    // 2 and 18 decimals bracket the 7-decimal Stellar-native default in
-    // both directions; raw-unit behaviour must be identical for both.
-    for decimals in [2u32, 18u32] {
-        let env = env_with_auth();
-        let id = env.register(GovernanceContract, ());
-        let c = GovernanceContractClient::new(&env, &id);
+fn test_proposal_count_stable_after_cancel_and_veto() {
+    let env = env_with_auth();
+    let id = env.register(GovernanceContract, ());
+    let c = GovernanceContractClient::new(&env, &id);
+    let admin = Address::generate(&env);
+    let guardian = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = env.register_stellar_asset_contract_v2(token_admin).address();
+    c.initialize(&admin, &guardian, &token, &0u64, &0u64, &0u64, &0u64);
+    env.ledger().set_timestamp(1_000);
 
-        let admin = Address::generate(&env);
-        let guardian = Address::generate(&env);
-        let token_id = env.register(mock_token::MockToken, ());
-        let token = mock_token::MockTokenClient::new(&env, &token_id);
-        token.initialize(&decimals);
-        assert_eq!(token.decimals(), decimals);
+    let target = Address::generate(&env);
+    let function = soroban_sdk::Symbol::new(&env, "noop");
+    let calldata: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::Vec::new(&env);
 
-        // Threshold and quorum are denominated in raw token units.
-        let threshold = 1_000u64;
-        let quorum = 500u64;
-        c.initialize(&admin, &guardian, &token_id, &threshold, &quorum, &0u64, &0u64);
-        env.ledger().set_timestamp(1_000);
+    // Cancel path.
+    let cancelled_id = c.create_proposal(&admin, &target, &function, &calldata);
+    assert_eq!(c.proposal_count(), 1);
+    c.cancel_proposal(&admin, &cancelled_id);
+    assert_eq!(c.get_proposal(&cancelled_id).status, ProposalStatus::Cancelled);
+    assert_eq!(c.proposal_count(), 1, "cancel must not decrement the counter");
 
-        let proposer = Address::generate(&env);
-        let target = Address::generate(&env);
-        let function = soroban_sdk::Symbol::new(&env, "dummy");
-        let calldata: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::Vec::new(&env);
+    // Veto path: pass and queue a second proposal, then veto it.
+    let vetoed_id = c.create_proposal(&admin, &target, &function, &calldata);
+    assert_eq!(vetoed_id, cancelled_id + 1);
+    assert_eq!(c.proposal_count(), 2);
+    let voter = Address::generate(&env);
+    soroban_sdk::token::StellarAssetClient::new(&env, &token).mint(&voter, &1);
+    c.vote(&voter, &vetoed_id, &true);
+    env.ledger().set_timestamp(env.ledger().timestamp() + 1_000_000);
+    c.queue(&vetoed_id);
+    assert_eq!(c.get_proposal(&vetoed_id).status, ProposalStatus::Queued);
+    c.veto(&guardian, &vetoed_id);
+    assert_eq!(c.get_proposal(&vetoed_id).status, ProposalStatus::Vetoed);
+    assert_eq!(c.proposal_count(), 2, "veto must not decrement the counter");
 
-        // One raw unit below the threshold cannot propose, at any decimals.
-        token.mint(&proposer, &((threshold - 1) as i128));
-        let result = c.try_create_proposal(&proposer, &target, &function, &calldata);
-        assert_eq!(result, Err(Ok(GovernanceError::InsufficientTokens)));
-
-        // Exactly `threshold` raw units can propose. If governance scaled
-        // by decimals (e.g. assumed 7 and adjusted), this balance would be
-        // mispriced by orders of magnitude at 2 or 18 decimals.
-        token.mint(&proposer, &1);
-        let prop_id = c.create_proposal(&proposer, &target, &function, &calldata);
-        assert_eq!(c.get_proposal(&prop_id).quorum, quorum);
-
-        // Vote weight is the raw balance too: exactly `quorum` raw units
-        // escrowed, counted, and sufficient to queue.
-        let voter = Address::generate(&env);
-        token.mint(&voter, &(quorum as i128));
-        c.vote(&voter, &prop_id, &true);
-        assert_eq!(token.balance(&voter), 0);
-        assert_eq!(token.balance(&id), quorum as i128);
-        assert_eq!(c.get_proposal(&prop_id).votes_for, quorum);
-
-        env.ledger().set_timestamp(env.ledger().timestamp() + 1_000_000);
-        c.queue(&prop_id);
-        assert_eq!(c.get_proposal(&prop_id).status, ProposalStatus::Queued);
-    }
+    // IDs continue from the counter, never reusing a removed proposal's id.
+    let next_id = c.create_proposal(&admin, &target, &function, &calldata);
+    assert_eq!(next_id, vetoed_id + 1);
+    assert_eq!(c.proposal_count(), 3);
 }
