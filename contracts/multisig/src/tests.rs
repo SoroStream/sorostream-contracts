@@ -34,6 +34,42 @@ fn owner_management_methods_preserve_their_invariants() {
 }
 
 #[test]
+fn add_owner_rejects_a_duplicate_of_an_address_added_at_runtime() {
+    // Issue #1047: extends owner_management_methods_preserve_their_invariants
+    // to the harder case — the duplicate rejection must also apply to
+    // addresses that joined the owner set via a successful add_owner call,
+    // not just to the initial owners from initialize(). Otherwise a bug in
+    // the post-add bookkeeping could let the owner set grow past its true
+    // size and silently violate the threshold invariant.
+    let (env, contract_id, _, _) = setup();
+    let client = MultiSigContractClient::new(&env, &contract_id);
+
+    let new_owner = Address::generate(&env);
+    assert!(
+        !client.is_owner(&new_owner),
+        "test precondition: the candidate must start outside the owner set"
+    );
+
+    // First add succeeds, so the candidate is now an owner.
+    client.add_owner(&new_owner);
+    assert!(client.is_owner(&new_owner));
+    let owners_after_first_add = client.get_owners();
+    let owner_count_after_first_add = client.owner_count();
+
+    // Re-adding the same address must be rejected with OwnerAlreadyExists.
+    assert_eq!(
+        client.try_add_owner(&new_owner),
+        Err(Ok(MultiSigError::OwnerAlreadyExists)),
+        "an address that just became an owner cannot be added again"
+    );
+
+    // Set and count are unchanged by the failed call: the rejection path
+    // must not mutate any owner-tracking state.
+    assert_eq!(client.get_owners(), owners_after_first_add);
+    assert_eq!(client.owner_count(), owner_count_after_first_add);
+}
+
+#[test]
 fn single_owner_threshold_cannot_exceed_one() {
     let env = Env::default();
     let contract_id = env.register(MultiSigContract, ());

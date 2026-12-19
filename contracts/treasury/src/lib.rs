@@ -100,10 +100,6 @@ impl TreasuryContract {
         if read_admin(&env).is_some() {
             return Err(TreasuryError::AlreadyInitialized);
         }
-        
-        // Validate that admin is not a burn address
-        validate_treasury_address(&env, &admin).expect("invalid admin address");
-        
         env.storage()
             .instance()
             .set(&Symbol::new(&env, ADMIN_KEY), &admin);
