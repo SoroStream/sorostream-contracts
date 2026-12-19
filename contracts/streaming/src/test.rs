@@ -760,6 +760,22 @@ fn test_reputation_starts_at_zero() {
 }
 
 #[test]
+fn test_get_reputation_unrecognized_address_returns_zero() {
+    // Zero-state baseline: an address that has never created a stream,
+    // triggered a renewal, or caused a cancellation has no entry in
+    // instance storage. `storage::get_reputation` returns `unwrap_or(0u64)`
+    // for a missing key, so the public entrypoint must surface exactly 0.
+    let t = TestEnv::new();
+    let client = t.client();
+    let stranger = Address::generate(&t.env);
+    assert_eq!(
+        client.get_reputation(&stranger),
+        0u64,
+        "get_reputation must return 0 for an address with no storage entry",
+    );
+}
+
+#[test]
 fn test_reputation_increments_on_renewal() {
     let t = TestEnv::new();
     let client = t.client();
