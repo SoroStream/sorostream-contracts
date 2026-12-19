@@ -208,7 +208,8 @@ impl GovernanceContract {
     ///
     /// * `token` — governance token used to check balances and vote weight.
     /// * `proposal_threshold` — minimum token balance required to create a proposal.
-    /// * `quorum` — minimum total votes (for + against) required for a proposal to pass.
+    /// * `quorum` — minimum total votes (for + against) required for a proposal to pass,
+    ///   as an absolute token amount (not a share of supply); see "Quorum basis".
     /// * `voting_period` — seconds the voting window stays open (0 = default 7 days, max 1 year).
     /// * `timelock_period` — seconds between queue and execution (0 = default 48 h, max 1 year).
     #[allow(clippy::too_many_arguments)]
@@ -696,6 +697,11 @@ impl GovernanceContract {
     }
 
     /// Updates the quorum. Only admin may call this.
+    ///
+    /// `quorum` is an absolute token amount, not a share of supply. The new
+    /// value applies only to proposals created after this call; open proposals
+    /// keep the quorum snapshotted at their `create_proposal` (see "Quorum
+    /// basis" in the module docs).
     pub fn set_quorum(env: Env, quorum: u64) -> Result<(), GovernanceError> {
         check_admin(&env);
         env.storage().instance().set(&Symbol::new(&env, QUORUM_KEY), &quorum);

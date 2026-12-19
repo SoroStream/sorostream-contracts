@@ -334,6 +334,16 @@ impl ProxyContract {
     /// The implementation is responsible for idempotency guards.
     /// `to_version` must differ from `from_version` to ensure a meaningful migration.
     ///
+    /// ## Version string format (#1069)
+    ///
+    /// Both strings must satisfy [`is_valid_version`]: an optional lowercase
+    /// `v` and one to three dot-separated decimal components (`"1"`, `"v2"`,
+    /// `"1.0"`, `"v1.2.3"`), at most [`MAX_VERSION_LEN`] bytes. Anything else
+    /// (`""`, `"1."`, `"1.0-beta"`, `" 1.0"`, `"V1"`, `"1.2.3.4"`) is rejected
+    /// with [`ProxyError::InvalidVersionFormat`] before the implementation is
+    /// called, so implementation contracts may rely on this shape. The stream
+    /// contract's versions (`"1.0.0"`) already follow it.
+    ///
     /// ## Version-string vs stored storage version
     ///
     /// `from_version` and `to_version` are **caller-supplied strings** that
@@ -363,6 +373,9 @@ impl ProxyContract {
         to_version: String,
     ) -> Result<(), ProxyError> {
         let _admin = check_admin(&env)?;
+        if !is_valid_version(&from_version) || !is_valid_version(&to_version) {
+            return Err(ProxyError::InvalidVersionFormat);
+        }
         // Validate that to_version differs from from_version
         if from_version == to_version {
             return Err(ProxyError::MigrationFailed);
@@ -389,6 +402,7 @@ impl ProxyContract {
 
 #[cfg(test)]
 mod test {
+    extern crate std;
     use super::*;
     use soroban_sdk::{contracterror, contractimpl, contract, testutils::Address as _, Address, BytesN, Env};
 
