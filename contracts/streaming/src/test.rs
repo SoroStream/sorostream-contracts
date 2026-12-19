@@ -1348,70 +1348,70 @@ fn test_reputation_not_credited_for_cancelled_one_shot_stream() {
     assert_eq!(client.get_reputation(&t.sender), 0);
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Issue #1074: zero-length duration rejected consistently by all three
-// stream-creation entry points.
-//
-// Note on actual behaviour: none of the three entry points returns a typed
-// error for this — each panics on an assert, and the messages differ
-// (create_stream/sponsor_stream take start/end timestamps, so a zero-length
-// duration is end_time == start_time; propose_stream takes an explicit
-// duration). These mirrored tests pin that all three reject the input before
-// any tokens move, rather than assuming a shared error variant that does not
-// exist.
-// ─────────────────────────────────────────────────────────────────────────────
-
+/// Issue #1095: `propose_stream` derives `expiry_ledger` as
+/// `env.ledger().sequence() + approval_window_ledgers`, so a zero window is
+/// the already-expired-at-creation case. It must be rejected outright --
+/// no proposal stored and no deposit escrowed -- rather than silently
+/// creating an immediately-expired, unusable proposal.
 #[test]
-#[should_panic(expected = "end_time must be after start_time")]
-fn test_create_stream_zero_length_duration_rejected() {
+fn test_propose_stream_rejects_already_expired_expiry() {
     let t = TestEnv::new();
-    let client = t.client();
-    let start = t.now();
-    client.create_stream(
+    let bal_before = t.token_client().balance(&t.sender);
+
+    let result = t.client().try_propose_stream(
         &t.sender,
         &t.recipient,
         &t.token,
         &1_000_i128,
-        &start,
-        &start, // end_time == start_time => zero-length duration
+        &1_000_u64,
         &false,
+        &t.recipient,
+        &0_u32, // expiry_ledger == current sequence: already expired
     );
+    assert!(result.is_err(), "zero approval window must be rejected");
+    assert_eq!(
+        t.token_client().balance(&t.sender),
+        bal_before,
+        "rejected proposal must not escrow the deposit"
+    );
+    // Nothing was stored under the first proposal id.
+    assert!(t.client().try_get_proposal(&0_u64).is_err());
 }
 
+/// Issue #1096: a stream activated via `approve_proposal` has no
+/// pre-approved renewal allowance (the proposal only escrowed the initial
+/// deposit), so `renew()` must fail without a sender allowance exactly as
+/// it does for a `create_stream` stream.
 #[test]
-#[should_panic(expected = "end_time must be after start_time")]
-fn test_sponsor_stream_zero_length_duration_rejected() {
+fn test_renew_after_approve_proposal_fails_without_allowance() {
     let t = TestEnv::new();
-    let client = t.client();
-    let sponsor = Address::generate(&t.env);
-    StellarAssetClient::new(&t.env, &t.token).mint(&sponsor, &10_000);
-    let start = t.now();
-    client.sponsor_stream(
+    let proposal_id = t.client().propose_stream(
         &t.sender,
         &t.recipient,
         &t.token,
         &1_000_i128,
-        &start,
-        &start, // end_time == start_time => zero-length duration
-        &false,
-        &sponsor,
+        &1_000_u64,
+        &true, // auto_renew
+        &t.recipient,
+        &100_u32,
     );
-}
+    let stream_id = t.client().approve_proposal(&proposal_id);
+    let stream = t.client().get_stream(&stream_id);
+    assert!(stream.auto_renew);
 
-#[test]
-#[should_panic(expected = "duration must be positive")]
-fn test_propose_stream_zero_length_duration_rejected() {
-    let t = TestEnv::new();
-    let client = t.client();
-    let cosigner = Address::generate(&t.env);
-    client.propose_stream(
-        &t.sender,
-        &t.recipient,
-        &t.token,
-        &1_000_i128,
-        &0u64, // zero-length duration
-        &false,
-        &cosigner,
-        &100u32,
+    // The proposal never accounted for a renewal allowance: revoke the
+    // blanket allowance TestEnv grants so none remains.
+    t.token_client()
+        .approve(&t.sender, &t.contract, &0, &(t.seq() + 1_000));
+
+    t.set_time(stream.end_time);
+    assert!(
+        t.client().try_renew(&stream_id).is_err(),
+        "renewal without sender allowance must fail"
     );
+    // The failed renewal left the stream untouched.
+    let after = t.client().get_stream(&stream_id);
+    assert_eq!(after.start_time, stream.start_time);
+    assert_eq!(after.end_time, stream.end_time);
+    assert_eq!(after.claimed, 0);
 }

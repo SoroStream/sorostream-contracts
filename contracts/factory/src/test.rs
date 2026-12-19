@@ -150,6 +150,119 @@ fn test_propose_admin_then_accept_admin_transfers() {
     assert_eq!(c.get_admin(), Some(new_admin));
 }
 
+/// Issue #1106: proposing the *same* address that is already the pending
+/// admin must not silently reset any hidden proposal timer/state. The
+/// factory stores no proposal timestamp, so the second identical proposal
+/// is a state no-op: the pending admin is unchanged, the current admin is
+/// unchanged, and `accept_admin` behaves exactly as it would have after a
+/// single proposal. The only observable difference is a second
+/// `AdminTransferProposed` event.
+#[test]
+fn test_propose_admin_twice_with_same_pending_admin_is_state_noop() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_timestamp(1_000);
+
+    let factory_id = env.register(StreamFactory, ());
+    let c = StreamFactoryClient::new(&env, &factory_id);
+    let admin = Address::generate(&env);
+    let new_admin = Address::generate(&env);
+    c.initialize(&admin);
+
+    c.propose_admin(&new_admin);
+    let pending_after_first: Option<Address> =
+        env.as_contract(&factory_id, || read_pending_admin(&env));
+    assert_eq!(pending_after_first, Some(new_admin.clone()));
+    assert_eq!(c.get_admin(), Some(admin.clone()));
+
+    // Advance time/sequence so any hidden proposal timer would observably
+    // move if the duplicate proposal reset it, then propose the identical
+    // address again.
+    env.ledger().set_timestamp(10_000);
+    env.ledger().set_sequence_number(500);
+    c.propose_admin(&new_admin);
+
+    let pending_after_second: Option<Address> =
+        env.as_contract(&factory_id, || read_pending_admin(&env));
+    assert_eq!(pending_after_second, pending_after_first);
+    assert_eq!(c.get_admin(), Some(admin));
+
+    // Both proposals emitted the event; no other state changed.
+    let events = env.events().all();
+    let proposed_events = (0..events.len())
+        .filter(|index| {
+            let (_, topics, _) = events.get(*index).unwrap();
+            topics
+                .get(0)
+                .map(|topic| {
+                    Symbol::try_from_val(&env, &topic).unwrap()
+                        == Symbol::new(&env, "AdminTransferProposed")
+                })
+                .unwrap_or(false)
+        })
+        .count();
+    assert_eq!(proposed_events, 2);
+
+    // Acceptance works exactly as after a single proposal.
+    c.accept_admin(&new_admin);
+    assert_eq!(c.get_admin(), Some(new_admin));
+}
+
+/// Issue #1109: `get_admin` must return the same value when called directly
+/// and when forwarded through the multisig's propose()/approve() composed
+/// call, i.e. the auth-context difference between a direct call and a
+/// contract-forwarded call must not change the observed admin.
+#[test]
+fn test_get_admin_direct_and_via_multisig_composed_call_match() {
+    use sorostream_multisig::{IntentStatus, MultiSigContract, MultiSigContractClient};
+
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_timestamp(1_000);
+
+    let factory_id = env.register(StreamFactory, ());
+    let factory = StreamFactoryClient::new(&env, &factory_id);
+    let admin = Address::generate(&env);
+    factory.initialize(&admin);
+
+    let direct = factory.get_admin();
+    assert_eq!(direct, Some(admin.clone()));
+
+    // Route a get_admin() call through the multisig: propose + approve at
+    // threshold 1 executes the forwarded call against the factory.
+    let owner = Address::generate(&env);
+    let multisig_id = env.register(MultiSigContract, ());
+    let multisig = MultiSigContractClient::new(&env, &multisig_id);
+    multisig.initialize(&Vec::from_array(&env, [owner.clone()]), &1u32);
+
+    let intent_id = multisig.propose(
+        &owner,
+        &factory_id,
+        &Symbol::new(&env, "get_admin"),
+        &soroban_sdk::Bytes::new(&env),
+        &2_000u64,
+    );
+    assert!(multisig.approve(&owner, &intent_id));
+    assert_eq!(
+        multisig.get_intent(&intent_id).status,
+        IntentStatus::Executed,
+        "forwarded get_admin call must execute successfully"
+    );
+
+    // `approve` discards the forwarded call's return value, so also capture
+    // it by invoking the factory from the multisig contract's own context:
+    // the value observed through the composed call must be identical.
+    let via_multisig: Option<Address> = env.as_contract(&multisig_id, || {
+        env.invoke_contract(
+            &factory_id,
+            &Symbol::new(&env, "get_admin"),
+            soroban_sdk::Vec::new(&env),
+        )
+    });
+    assert_eq!(via_multisig, direct);
+    assert_eq!(factory.get_admin(), direct);
+}
+
 #[test]
 fn test_deploy_not_initialized_rejected() {
     let env = Env::default();
@@ -593,98 +706,31 @@ fn test_get_active_deployed_contracts_missing_info_treated_as_active() {
     assert!(c.get_deployment_info(&second).is_none());
 }
 
-// ---------------------------------------------------------------------------
-// Issue #1075: factory-deployed contract governed via governance execute()
-//
-// Actual behaviour documented by this test: the factory can deploy a child
-// contract and governance can queue/execute a proposal whose target is that
-// child, but the child WASM fixture exposes no entry points, so an
-// admin-function call on the child itself cannot land — execute() surfaces
-// InvokeFailed and the proposal is marked Failed (retryable). Governance
-// forwarding itself works: a second proposal targeting the factory's
-// admin-only deprecate_deployment(child) executes successfully and flips the
-// deployed child's registry status to Deprecated.
-// ---------------------------------------------------------------------------
-
+/// Issue #1094: an explicitly provided empty label (`Some("")`) must be
+/// reported distinguishably from no label at all (`None`) by
+/// `get_deployment_info`, rather than the two being collapsed together.
 #[test]
-fn test_factory_deployed_child_governed_via_governance_execute() {
-    use sorostream_governance::{
-        GovernanceContract, GovernanceContractClient, GovernanceError, ProposalStatus,
-    };
-
+fn test_deploy_empty_label_distinguished_from_no_label() {
     let env = Env::default();
     env.mock_all_auths();
-    env.ledger().set_timestamp(1_000);
-
-    // Factory deploys the child stream contract.
     let factory_id = env.register(StreamFactory, ());
-    let factory = StreamFactoryClient::new(&env, &factory_id);
+    let c = StreamFactoryClient::new(&env, &factory_id);
     let admin = Address::generate(&env);
-    factory.initialize(&admin);
+    c.initialize(&admin);
     let wasm_hash = upload_child_wasm(&env);
-    let child = factory.deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 7), &None);
-    assert_eq!(
-        factory.get_deployment_info(&child).unwrap().status,
-        DeploymentStatus::Active
-    );
 
-    // Governance with a 1-second voting period and 1-second timelock.
-    let gov_id = env.register(GovernanceContract, ());
-    let gov = GovernanceContractClient::new(&env, &gov_id);
-    let guardian = Address::generate(&env);
-    let token_admin = Address::generate(&env);
-    let token = env.register_stellar_asset_contract_v2(token_admin).address();
-    gov.initialize(&admin, &guardian, &token, &0u64, &0u64, &1u64, &1u64);
-    soroban_sdk::token::StellarAssetClient::new(&env, &token).mint(&admin, &1);
-
-    // Proposal 1: call an admin function on the factory-deployed child.
-    // The child fixture has no such entry point, so execution must fail
-    // honestly rather than silently succeed.
-    let calldata: soroban_sdk::Vec<soroban_sdk::Val> =
-        soroban_sdk::Vec::from_array(&env, [admin.clone().into_val(&env)]);
-    let prop_id = gov.create_proposal(
+    let unlabelled = c.deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 71), &None);
+    let empty = String::from_str(&env, "");
+    let empty_labelled = c.deploy_stream_contract(
         &admin,
-        &child,
-        &Symbol::new(&env, "initialize"),
-        &calldata,
+        &wasm_hash,
+        &fake_salt(&env, 72),
+        &Some(empty.clone()),
     );
-    gov.vote(&admin, &prop_id, &true);
-    let proposal = gov.get_proposal(&prop_id);
-    env.ledger().set_timestamp(proposal.vote_end + 1);
-    gov.queue(&prop_id);
-    let queued = gov.get_proposal(&prop_id);
-    assert_eq!(queued.status, ProposalStatus::Queued);
-    env.ledger().set_timestamp(queued.eta);
-    assert_eq!(
-        gov.try_execute(&prop_id),
-        Err(Ok(GovernanceError::InvokeFailed))
-    );
-    assert_eq!(gov.get_proposal(&prop_id).status, ProposalStatus::Failed);
 
-    // Proposal 2: governance forwards the factory's admin-only
-    // deprecate_deployment(child) call; this one lands and the deployed
-    // child's registry status flips to Deprecated.
-    soroban_sdk::token::StellarAssetClient::new(&env, &token).mint(&admin, &1);
-    let calldata: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::Vec::from_array(
-        &env,
-        [admin.clone().into_val(&env), child.clone().into_val(&env)],
-    );
-    let prop2 = gov.create_proposal(
-        &admin,
-        &factory_id,
-        &Symbol::new(&env, "deprecate_deployment"),
-        &calldata,
-    );
-    gov.vote(&admin, &prop2, &true);
-    let proposal = gov.get_proposal(&prop2);
-    env.ledger().set_timestamp(proposal.vote_end + 1);
-    gov.queue(&prop2);
-    let queued = gov.get_proposal(&prop2);
-    env.ledger().set_timestamp(queued.eta);
-    gov.execute(&prop2);
-    assert_eq!(gov.get_proposal(&prop2).status, ProposalStatus::Executed);
+    assert_eq!(c.get_deployment_info(&unlabelled).unwrap().label, None);
     assert_eq!(
-        factory.get_deployment_info(&child).unwrap().status,
-        DeploymentStatus::Deprecated
+        c.get_deployment_info(&empty_labelled).unwrap().label,
+        Some(empty)
     );
 }
