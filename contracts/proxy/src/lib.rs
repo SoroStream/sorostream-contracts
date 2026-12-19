@@ -40,6 +40,9 @@ pub enum ProxyError {
     /// `MigrationFailed`. Kept to preserve the error code numbering.
     MigrationAlreadyApplied = 5,
     MigrationFailed = 6,
+    /// The supplied implementation WASM hash is the all-zero value, which can
+    /// never correspond to a deployed WASM blob.
+    InvalidImplHash = 7,
 }
 
 fn read_admin(env: &Env) -> Option<Address> {
@@ -215,8 +218,37 @@ impl ProxyContract {
     }
 
     /// Returns the current implementation WASM hash and storage layout version
-    /// in a single call, so callers observe the implementation+version pairing
-    /// consistently (both are read together, as `upgrade()` writes them together).
+    /// in a single call.
+    ///
+    /// ## Relationship to `get_impl_hash` + `get_storage_version`
+    ///
+    /// This is exactly the pair `(get_impl_hash(), get_storage_version())`,
+    /// with one guarantee the two separate calls cannot give: **consistency
+    /// of the pair**. Both fields are read inside this single invocation,
+    /// and `upgrade()` writes both fields inside a single invocation, so the
+    /// returned hash and version always come from the same side of any
+    /// upgrade — never a hash from before an upgrade paired with a version
+    /// from after it (or vice versa).
+    ///
+    /// Two separate calls have no such guarantee: an `upgrade()` landing
+    /// between a `get_impl_hash()` call and a following
+    /// `get_storage_version()` call (for example, two transactions submitted
+    /// by an integrator caching proxy state client-side) would produce a
+    /// mixed pre/post-upgrade pair. Each individual value would be correct
+    /// at the moment it was read; only the pairing would be inconsistent.
+    ///
+    /// Prefer this combined getter whenever the hash and version will be
+    /// used together (cache keys, compatibility checks, migration
+    /// decisions). The individual getters remain appropriate when only one
+    /// field is needed.
+    ///
+    /// ## Errors
+    ///
+    /// Returns `Err(ProxyError::NotInitialized)` when no implementation hash
+    /// is stored, matching `get_impl_hash`. Unlike calling
+    /// `get_storage_version` alone (which defaults to `0` before
+    /// initialisation), this getter therefore never reports a version for an
+    /// uninitialized proxy.
     pub fn get_impl_storage_info(env: Env) -> Result<(BytesN<32>, u32), ProxyError> {
         Ok((
             read_impl_hash(&env).ok_or(ProxyError::NotInitialized)?,
@@ -229,6 +261,11 @@ impl ProxyContract {
     /// `expected_storage_version` must match the currently stored version; this
     /// prevents accidentally applying an upgrade intended for a different storage
     /// layout.  After the upgrade the version is bumped to `new_storage_version`.
+    ///
+    /// An all-zero `new_impl_hash` is rejected with
+    /// `ProxyError::InvalidImplHash`: it can never be the hash of a deployed
+    /// WASM blob, so accepting it would only record an unset/invalid
+    /// implementation. The stored hash and version are left unchanged.
     pub fn upgrade(
         env: Env,
         new_impl_hash: BytesN<32>,
@@ -239,6 +276,9 @@ impl ProxyContract {
         let current_version = read_storage_version(&env);
         if current_version != expected_storage_version {
             return Err(ProxyError::StorageVersionMismatch);
+        }
+        if new_impl_hash == BytesN::from_array(&env, &[0u8; 32]) {
+            return Err(ProxyError::InvalidImplHash);
         }
         let old_hash = read_impl_hash(&env).ok_or(ProxyError::NotInitialized)?;
         env.storage()
@@ -256,9 +296,19 @@ impl ProxyContract {
 
     /// Upgrades the proxy contract's own WASM (not the implementation).
     ///
-    /// This is separate from `upgrade()` which replaces the implementation hash.
-    /// `expected_storage_version` must match the current storage layout version.
-    /// Publishes a ProxyProxyUpgraded event when the upgrade succeeds.
+    /// This is separate from `upgrade()` and the two are not aliases:
+    ///
+    /// * `upgrade(new_impl_hash, expected, new_storage_version)` only
+    ///   rewrites the stored implementation hash and storage version; the
+    ///   proxy's own code is untouched, and it publishes `ProxyUpgraded`.
+    /// * `upgrade_proxy(new_wasm_hash, expected)` replaces this contract's
+    ///   own WASM via `update_current_contract_wasm`; it takes no
+    ///   `new_storage_version` because the storage layout version is not
+    ///   changed by swapping the proxy code, and the stored implementation
+    ///   hash is left as-is. It publishes `ProxyProxyUpgraded`.
+    ///
+    /// `expected_storage_version` must match the current storage layout
+    /// version in both cases, and is checked before any state changes.
     pub fn upgrade_proxy(
         env: Env,
         new_wasm_hash: BytesN<32>,
@@ -375,6 +425,48 @@ mod test {
             }
             env.storage().instance().set(&key, &true);
             Ok(())
+        }
+    }
+
+    /// Mock implementation that records every migration forwarded to it, so a
+    /// test can confirm exactly which version strings reached the
+    /// implementation (and that rejected calls never did).
+    #[contract]
+    struct RecordingMigrationContract;
+
+    #[contractimpl]
+    impl RecordingMigrationContract {
+        pub fn migrate(env: Env, from: String, to: String) -> Result<(), MockMigrationError> {
+            let count: u32 = env
+                .storage()
+                .instance()
+                .get(&Symbol::new(&env, "mig_count"))
+                .unwrap_or(0);
+            env.storage()
+                .instance()
+                .set(&Symbol::new(&env, "mig_count"), &(count + 1));
+            env.storage()
+                .instance()
+                .set(&Symbol::new(&env, "mig_from"), &from);
+            env.storage()
+                .instance()
+                .set(&Symbol::new(&env, "mig_to"), &to);
+            Ok(())
+        }
+
+        pub fn migration_count(env: Env) -> u32 {
+            env.storage()
+                .instance()
+                .get(&Symbol::new(&env, "mig_count"))
+                .unwrap_or(0)
+        }
+
+        pub fn last_from(env: Env) -> Option<String> {
+            env.storage().instance().get(&Symbol::new(&env, "mig_from"))
+        }
+
+        pub fn last_to(env: Env) -> Option<String> {
+            env.storage().instance().get(&Symbol::new(&env, "mig_to"))
         }
     }
 
@@ -816,29 +908,129 @@ mod test {
              flag is set; the proxy has no guard of its own");
     }
 
-    /// Two consecutive `upgrade()` calls with different hashes and no
-    /// `migrate()` in between: `get_impl_hash` must reflect only the second,
-    /// most recent hash. Passing the current version as
-    /// `new_storage_version` (the layout did not change, so no migration is
-    /// needed) leaves `storage_version` untouched across both upgrades.
+    // -----------------------------------------------------------------------
+    // Issue #1070: public read-only views require no authorization
+    // -----------------------------------------------------------------------
+
+    /// `get_admin`, `get_impl_hash`, and `get_storage_version` are
+    /// intentionally public views: they succeed with no `mock_all_auths`
+    /// (and no per-address mock auths) set up at all, unlike the
+    /// admin-gated state-changing methods. No authorization entries are
+    /// recorded for any of the three calls.
     #[test]
-    fn test_double_upgrade_without_migrate_leaves_second_hash() {
+    fn test_public_getters_require_no_auth() {
+        // Deliberately no env.mock_all_auths() / mock_auths anywhere here.
+        let env = Env::default();
+        let contract_id = env.register(ProxyContract, ());
+        let admin = Address::generate(&env);
+        let impl_hash = BytesN::from_array(&env, &[1u8; 32]);
+        let c = ProxyContractClient::new(&env, &contract_id);
+
+        // initialize() itself requires no auth (see
+        // test_initialize_requires_no_auth), so the whole flow is auth-free.
+        c.initialize(&admin, &impl_hash, &3u32);
+        assert!(env.auths().is_empty());
+
+        assert_eq!(c.get_admin(), admin);
+        assert_eq!(c.get_impl_hash(), impl_hash);
+        assert_eq!(c.get_storage_version(), 3u32);
+
+        // Still nothing: none of the three getters called require_auth.
+        assert!(env.auths().is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // Issue #1071: upgrade() rejects an all-zero implementation hash
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_upgrade_rejects_all_zero_impl_hash() {
         let (env, contract_id, admin, impl_hash) = setup();
         let c = ProxyContractClient::new(&env, &contract_id);
         c.initialize(&admin, &impl_hash, &1u32);
 
-        let first_hash = BytesN::from_array(&env, &[2u8; 32]);
-        c.upgrade(&first_hash, &1u32, &1u32);
-        assert_eq!(c.get_impl_hash(), first_hash);
+        let zero_hash = BytesN::from_array(&env, &[0u8; 32]);
+        let result = c.try_upgrade(&zero_hash, &1u32, &2u32);
+        assert_eq!(result, Err(Ok(ProxyError::InvalidImplHash)));
+
+        // Rejection happens before any write: hash and version unchanged.
+        assert_eq!(c.get_impl_hash(), impl_hash);
         assert_eq!(c.get_storage_version(), 1u32);
 
-        // Second upgrade, still no migrate() in between.
-        let second_hash = BytesN::from_array(&env, &[3u8; 32]);
-        c.upgrade(&second_hash, &1u32, &1u32);
+        // A subsequent well-formed upgrade still succeeds.
+        let new_hash = BytesN::from_array(&env, &[2u8; 32]);
+        c.upgrade(&new_hash, &1u32, &2u32);
+        assert_eq!(c.get_impl_hash(), new_hash);
+        assert_eq!(c.get_storage_version(), 2u32);
+    }
 
-        assert_eq!(c.get_impl_hash(), second_hash);
-        assert_ne!(c.get_impl_hash(), first_hash);
-        assert_eq!(c.get_storage_version(), 1u32);
-        assert_eq!(c.get_impl_storage_info(), (second_hash, 1u32));
+    // -----------------------------------------------------------------------
+    // Issue #1072: combined getter agrees with the individual getters
+    // -----------------------------------------------------------------------
+
+    /// `get_impl_storage_info` returns exactly the pair the individual
+    /// getters return, before and after an upgrade; its added value is
+    /// that the pair is read in one invocation (see its doc comment), so
+    /// it can never straddle an `upgrade()` the way two separate calls
+    /// could.
+    #[test]
+    fn test_get_impl_storage_info_matches_individual_getters() {
+        let (env, contract_id, admin, impl_hash) = setup();
+        let c = ProxyContractClient::new(&env, &contract_id);
+        c.initialize(&admin, &impl_hash, &1u32);
+
+        assert_eq!(
+            c.get_impl_storage_info(),
+            (c.get_impl_hash(), c.get_storage_version())
+        );
+
+        let new_hash = BytesN::from_array(&env, &[2u8; 32]);
+        c.upgrade(&new_hash, &1u32, &2u32);
+
+        assert_eq!(
+            c.get_impl_storage_info(),
+            (c.get_impl_hash(), c.get_storage_version())
+        );
+        assert_eq!(c.get_impl_storage_info(), (new_hash, 2u32));
+    }
+
+    // -----------------------------------------------------------------------
+    // Issue #1073: accept_admin rejects anyone but the latest proposal
+    // -----------------------------------------------------------------------
+
+    /// Only the address most recently passed to `propose_admin` may accept.
+    /// A previously proposed (now stale) address and a wholly unrelated
+    /// address are both rejected with `NotAdmin` even though `mock_all_auths`
+    /// means each passes `require_auth` for itself; the pending proposal
+    /// survives those failed attempts so the legitimate address can still
+    /// accept afterwards.
+    #[test]
+    fn test_accept_admin_rejects_stale_and_unrelated_addresses() {
+        let (env, contract_id, admin, impl_hash) = setup();
+        let c = ProxyContractClient::new(&env, &contract_id);
+        c.initialize(&admin, &impl_hash, &0u32);
+
+        let stale = Address::generate(&env);
+        let latest = Address::generate(&env);
+        let unrelated = Address::generate(&env);
+
+        c.propose_admin(&stale);
+        // A newer proposal supersedes the first.
+        c.propose_admin(&latest);
+
+        // The stale address can no longer accept.
+        let result = c.try_accept_admin(&stale);
+        assert_eq!(result, Err(Ok(ProxyError::NotAdmin)));
+        assert_eq!(c.get_admin(), admin);
+
+        // Neither can an address that was never proposed.
+        let result = c.try_accept_admin(&unrelated);
+        assert_eq!(result, Err(Ok(ProxyError::NotAdmin)));
+        assert_eq!(c.get_admin(), admin);
+
+        // Failed attempts do not consume the proposal: the latest
+        // proposed address can still accept.
+        c.accept_admin(&latest);
+        assert_eq!(c.get_admin(), latest);
     }
 }

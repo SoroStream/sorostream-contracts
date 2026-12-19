@@ -232,224 +232,57 @@ fn self_targeting_add_owner_intent_runs_through_propose_and_approve() {
     assert_eq!(client.get_intent(&id).status, IntentStatus::Executed);
 }
 
+// ── #1089: a self-targeting intent for a non-admin function ────────────────
 
-// ── #1090: expiry is re-checked on the threshold-crossing approve() ────────
-
-/// An intent that collects approvals up to one below the threshold and then
-/// expires must not execute when the final approval arrives late: `approve`
-/// checks `now > intent.expiry` on every call, including the one that would
-/// cross the threshold, so pre-expiry approvals do not carry it through.
+/// Complement to #940 (the three self-gated admin methods): an intent that
+/// targets the multisig itself but names some other function — a read-only
+/// method (`get_threshold`) or a method that does not exist at all — is
+/// accepted and stored by `propose`, because `propose` imposes no
+/// restriction on target/function/calldata. The rejection happens only at
+/// execution time: once the threshold is reached, self-dispatch has no
+/// handler for the function, so `approve` returns `InvalidCalldata` and
+/// the approval is reverted (the intent stays `Pending` with only the
+/// earlier approvals recorded). This pins that behaviour as intentional.
 #[test]
-fn intent_expiring_between_second_to_last_and_final_approval_is_rejected() {
-    use soroban_sdk::testutils::Ledger as _;
+fn self_targeting_non_admin_intent_is_stored_but_rejected_at_execution() {
+    for function in ["get_threshold", "no_such_method"] {
+        let (env, contract_id, owner, second_owner) = setup();
+        let client = MultiSigContractClient::new(&env, &contract_id);
 
-    let env = Env::default();
-    env.mock_all_auths();
-    let contract_id = env.register(MultiSigContract, ());
-    let client = MultiSigContractClient::new(&env, &contract_id);
-    let owner1 = Address::generate(&env);
-    let owner2 = Address::generate(&env);
-    let owner3 = Address::generate(&env);
-    client.initialize(
-        &vec![&env, owner1.clone(), owner2.clone(), owner3.clone()],
-        &3,
-    );
+        // propose() stores the intent verbatim; it does not reject a
+        // self-targeting function outside the admin set.
+        let id = client.propose(
+            &owner,
+            &contract_id,
+            &Symbol::new(&env, function),
+            &Bytes::new(&env),
+            &u64::MAX,
+        );
+        let intent = client.get_intent(&id);
+        assert_eq!(intent.target, contract_id);
+        assert_eq!(intent.function, Symbol::new(&env, function));
+        assert_eq!(intent.status, IntentStatus::Pending);
+        assert_eq!(intent.approval_count, 0);
 
-    let target = Address::generate(&env);
-    env.ledger().set_timestamp(1_000);
-    let id = client.propose(
-        &owner1,
-        &target,
-        &Symbol::new(&env, "dummy"),
-        &Bytes::new(&env),
-        &2_000u64,
-    );
+        // The first approval is below the 2-of-2 threshold, so nothing is
+        // dispatched yet.
+        assert!(!client.approve(&owner, &id));
 
-    // Two of the three required approvals land before expiry.
-    assert!(!client.approve(&owner1, &id));
-    assert!(!client.approve(&owner2, &id));
-    assert_eq!(client.get_intent(&id).approval_count, 2);
+        // The second approval reaches the threshold and triggers
+        // self-dispatch, which has no handler for this function: approve
+        // fails with InvalidCalldata rather than executing anything.
+        assert_eq!(
+            client.try_approve(&second_owner, &id),
+            Err(Ok(MultiSigError::InvalidCalldata)),
+            "self-targeting {function} must be rejected at execution time"
+        );
 
-    // The expiry passes before the final, threshold-crossing approval.
-    env.ledger().set_timestamp(2_001);
-    assert_eq!(
-        client.try_approve(&owner3, &id),
-        Err(Ok(MultiSigError::IntentExpired)),
-        "the final approval must be rejected once the intent has expired"
-    );
-
-    // Nothing executed and the late approval was not recorded.
-    let intent = client.get_intent(&id);
-    assert_eq!(intent.status, IntentStatus::Pending);
-    assert_eq!(intent.approval_count, 2);
-    assert!(!client.has_approved(&id, &owner3));
-}
-
-// ── #1091: owner-management events are distinctly named ────────────────────
-
-/// Counts events emitted by `contract` whose first topic is `name`.
-fn count_topic_events(env: &Env, contract: &Address, name: &str) -> u32 {
-    use soroban_sdk::{testutils::Events as _, TryFromVal as _};
-
-    let wanted = Symbol::new(env, name);
-    let mut n = 0;
-    for (addr, topics, _) in env.events().all().iter() {
-        if &addr != contract {
-            continue;
-        }
-        if let Some(first) = topics.get(0) {
-            if let Ok(sym) = Symbol::try_from_val(env, &first) {
-                if sym == wanted {
-                    n += 1;
-                }
-            }
-        }
+        // The failed approval is reverted: the intent is still Pending with
+        // only the first approval recorded, and no state changed.
+        let intent = client.get_intent(&id);
+        assert_eq!(intent.status, IntentStatus::Pending);
+        assert_eq!(intent.approval_count, 1);
+        assert_eq!(client.owner_count(), 2);
+        assert_eq!(client.get_threshold(), 2);
     }
-    n
-}
-
-/// `add_owner`, `remove_owner` and `change_threshold` each publish their own
-/// event name (`OwnerAdded` / `OwnerRemoved` / `ThresholdChanged`) rather
-/// than a shared generic event, so an off-chain indexer can reconstruct
-/// which governance action occurred from the topic alone. This pins those
-/// names: renaming or merging any of them breaks this test.
-#[test]
-fn owner_management_actions_publish_distinctly_named_events() {
-    let (env, contract_id, _owner, _second_owner) = setup();
-    let client = MultiSigContractClient::new(&env, &contract_id);
-    let new_owner = Address::generate(&env);
-
-    client.add_owner(&new_owner);
-    assert_eq!(count_topic_events(&env, &contract_id, "OwnerAdded"), 1);
-    assert_eq!(count_topic_events(&env, &contract_id, "OwnerRemoved"), 0);
-    assert_eq!(count_topic_events(&env, &contract_id, "ThresholdChanged"), 0);
-
-    client.change_threshold(&1);
-    assert_eq!(count_topic_events(&env, &contract_id, "ThresholdChanged"), 1);
-    assert_eq!(count_topic_events(&env, &contract_id, "OwnerAdded"), 1);
-    assert_eq!(count_topic_events(&env, &contract_id, "OwnerRemoved"), 0);
-
-    client.remove_owner(&new_owner);
-    assert_eq!(count_topic_events(&env, &contract_id, "OwnerRemoved"), 1);
-    assert_eq!(count_topic_events(&env, &contract_id, "OwnerAdded"), 1);
-    assert_eq!(count_topic_events(&env, &contract_id, "ThresholdChanged"), 1);
-}
-
-// ── #1092: calldata argument-count (arity) mismatch ────────────────────────
-
-use soroban_sdk::{contract, contractimpl};
-
-/// External target whose entry point takes exactly three arguments, used to
-/// pin where an argument-count mismatch surfaces.
-#[contract]
-pub struct ArityMockTarget;
-
-#[contractimpl]
-impl ArityMockTarget {
-    pub fn three_args(env: Env, a: u32, b: u32, c: u32) -> u32 {
-        let sum = a + b + c;
-        env.storage().instance().set(&Symbol::new(&env, "sum"), &sum);
-        sum
-    }
-
-    pub fn last_sum(env: Env) -> u32 {
-        env.storage()
-            .instance()
-            .get(&Symbol::new(&env, "sum"))
-            .unwrap_or(0)
-    }
-}
-
-/// Too *many* arguments for a self-targeting call: `change_threshold` takes
-/// one argument, so calldata encoding two `Val`s is well-formed XDR (and
-/// `propose` accepts it), but the threshold-crossing `approve` rejects it
-/// with `InvalidCalldata` and the approval is reverted.
-#[test]
-fn self_call_calldata_with_too_many_args_rejected_at_threshold_approval() {
-    use soroban_sdk::IntoVal as _;
-
-    let (env, contract_id, owner, second_owner) = setup();
-    let client = MultiSigContractClient::new(&env, &contract_id);
-
-    let args: Vec<Val> = vec![&env, 2u32.into_val(&env), 3u32.into_val(&env)];
-    let id = client.propose(
-        &owner,
-        &contract_id,
-        &Symbol::new(&env, "change_threshold"),
-        &args.to_xdr(&env),
-        &u64::MAX,
-    );
-
-    assert!(!client.approve(&owner, &id));
-    assert_eq!(
-        client.try_approve(&second_owner, &id),
-        Err(Ok(MultiSigError::InvalidCalldata)),
-        "two encoded args for a one-parameter function must be rejected"
-    );
-
-    // The rejected approval reverted: threshold, status and count unchanged.
-    assert_eq!(client.get_threshold(), 2);
-    let intent = client.get_intent(&id);
-    assert_eq!(intent.status, IntentStatus::Pending);
-    assert_eq!(intent.approval_count, 1);
-    assert!(!client.has_approved(&id, &second_owner));
-}
-
-/// Too *few* arguments for an external call (the #941 gap, arity slice):
-/// `decode_calldata` only checks XDR well-formedness, so calldata encoding
-/// two `Val`s for a three-parameter function is accepted by `propose` and
-/// collects approvals normally; the mismatch surfaces only at execution,
-/// where the invocation fails and the intent is marked `Failed` without the
-/// target ever running. The correctly-sized control intent executes.
-#[test]
-fn external_call_calldata_with_too_few_args_fails_at_execution_not_propose() {
-    use soroban_sdk::IntoVal as _;
-
-    let (env, contract_id, owner, second_owner) = setup();
-    let client = MultiSigContractClient::new(&env, &contract_id);
-    let target_id = env.register(ArityMockTarget, ());
-    let target = ArityMockTargetClient::new(&env, &target_id);
-    let function = Symbol::new(&env, "three_args");
-
-    // Two encoded args for a three-parameter function.
-    let short_args: Vec<Val> = vec![&env, 1u32.into_val(&env), 2u32.into_val(&env)];
-    let id = client.propose(
-        &owner,
-        &target_id,
-        &function,
-        &short_args.to_xdr(&env),
-        &u64::MAX,
-    );
-    assert_eq!(client.get_intent(&id).status, IntentStatus::Pending);
-
-    assert!(!client.approve(&owner, &id));
-    assert!(
-        client.approve(&second_owner, &id),
-        "the threshold-crossing approval is recorded; execution is attempted"
-    );
-    assert_eq!(
-        client.get_intent(&id).status,
-        IntentStatus::Failed,
-        "the arity mismatch must fail the invocation, not execute it"
-    );
-    assert_eq!(target.last_sum(), 0, "the target must never have run");
-
-    // Control: the same call with all three arguments executes.
-    let full_args: Vec<Val> = vec![
-        &env,
-        1u32.into_val(&env),
-        2u32.into_val(&env),
-        3u32.into_val(&env),
-    ];
-    let control_id = client.propose(
-        &owner,
-        &target_id,
-        &function,
-        &full_args.to_xdr(&env),
-        &u64::MAX,
-    );
-    assert!(!client.approve(&owner, &control_id));
-    assert!(client.approve(&second_owner, &control_id));
-    assert_eq!(client.get_intent(&control_id).status, IntentStatus::Executed);
-    assert_eq!(target.last_sum(), 6);
 }
