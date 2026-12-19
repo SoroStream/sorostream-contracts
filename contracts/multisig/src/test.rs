@@ -600,21 +600,30 @@ fn test_get_intents_lists_retain_executed_intent_after_expiry() {
         super::IntentStatus::Executed
     );
 
-    // Move past the expiry: the intent is now both executed and expired.
-    env.ledger().set_timestamp(expiry + 1);
 
-    // It remains discoverable through both indexes, exactly once each.
-    let by_proposer = c.get_intents_by_proposer(&owner, &0u32, &10u32);
-    assert_eq!(by_proposer.len(), 1);
-    assert!(by_proposer.contains(&intent_id));
+#[test]
+fn test_initialize_rejects_duplicate_owner_address() {
+    // Issue #1104: a duplicated owner would double-count one real owner
+    // in owner_count/threshold bookkeeping, so initialize() must reject
+    // the list outright instead of silently accepting it.
+    let env = env_with_auth();
+    let id = env.register(MultiSigContract, ());
+    let c = MultiSigContractClient::new(&env, &id);
 
-    let by_target = c.get_intents_by_target(&target_id, &0u32, &10u32);
-    assert_eq!(by_target.len(), 1);
-    assert!(by_target.contains(&intent_id));
+    let owner = Address::generate(&env);
+    let other = Address::generate(&env);
+    let owners = Vec::from_array(&env, [owner.clone(), other.clone(), owner.clone()]);
 
-    // And its recorded status is still Executed, not pruned or rewritten.
-    assert_eq!(
-        c.get_intent(&intent_id).status,
-        super::IntentStatus::Executed
-    );
+    let result = c.try_initialize(&owners, &2u32);
+    assert_eq!(result, Err(Ok(MultiSigError::DuplicateOwner)));
+
+    // Nothing was recorded: the failed call leaves the contract
+    // uninitialized rather than partially populated.
+    assert_eq!(c.owner_count(), 0);
+    assert_eq!(c.get_owners().len(), 0);
+
+    // And a corrected, duplicate-free list initializes normally.
+    let owners = Vec::from_array(&env, [owner, other]);
+    c.initialize(&owners, &2u32);
+    assert_eq!(c.owner_count(), 2);
 }

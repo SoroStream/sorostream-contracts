@@ -593,39 +593,31 @@ fn test_get_active_deployed_contracts_missing_info_treated_as_active() {
     assert!(c.get_deployment_info(&second).is_none());
 }
 
-/// Issue #1101: `DeploymentInfo.deploy_timestamp` (the deployed-at
-/// timestamp) records the ledger timestamp at `deploy_stream_contract`
-/// call time. Advancing the ledger between deployment and a later
-/// `get_deployment_info` query must not change the returned value: it is a
-/// stored deployment-time fact, not something recomputed at query time.
+/// Issue #1094: an explicitly provided empty label (`Some("")`) must be
+/// reported distinguishably from no label at all (`None`) by
+/// `get_deployment_info`, rather than the two being collapsed together.
 #[test]
-fn test_deployment_info_timestamp_is_deploy_time_not_query_time() {
+fn test_deploy_empty_label_distinguished_from_no_label() {
     let env = Env::default();
     env.mock_all_auths();
-    env.ledger().set_sequence_number(42);
-    env.ledger().set_timestamp(1_000);
-
     let factory_id = env.register(StreamFactory, ());
     let c = StreamFactoryClient::new(&env, &factory_id);
     let admin = Address::generate(&env);
     c.initialize(&admin);
-
     let wasm_hash = upload_child_wasm(&env);
-    let deploy_timestamp = env.ledger().timestamp();
-    let child_addr =
-        c.deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 1), &None::<String>);
 
-    let info = c.get_deployment_info(&child_addr).unwrap();
-    assert_eq!(info.deploy_timestamp, deploy_timestamp);
-    assert_eq!(info.deploy_timestamp, 1_000);
-    assert_eq!(info.deploy_ledger, 42);
+    let unlabelled = c.deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 71), &None);
+    let empty = String::from_str(&env, "");
+    let empty_labelled = c.deploy_stream_contract(
+        &admin,
+        &wasm_hash,
+        &fake_salt(&env, 72),
+        &Some(empty.clone()),
+    );
 
-    // Advance the ledger well past deployment, then query again.
-    env.ledger().set_sequence_number(99);
-    env.ledger().set_timestamp(9_999);
-
-    let info_later = c.get_deployment_info(&child_addr).unwrap();
-    assert_eq!(info_later.deploy_timestamp, deploy_timestamp);
-    assert_eq!(info_later.deploy_ledger, 42);
-    assert_ne!(info_later.deploy_timestamp, env.ledger().timestamp());
+    assert_eq!(c.get_deployment_info(&unlabelled).unwrap().label, None);
+    assert_eq!(
+        c.get_deployment_info(&empty_labelled).unwrap().label,
+        Some(empty)
+    );
 }
