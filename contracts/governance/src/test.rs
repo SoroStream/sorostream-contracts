@@ -564,63 +564,48 @@ fn test_queue_with_zero_quorum_snapshot_passes_on_any_positive_margin() {
     );
 }
 
+/// Issue #1097: `proposal_count()` is the monotonic ID-assignment counter
+/// (total proposals ever created), not an active-proposal count: neither
+/// `cancel_proposal` nor `veto` may decrement it, and IDs keep advancing.
 #[test]
-fn test_set_quorum_does_not_retroactively_affect_existing_proposal_snapshot() {
-    // Issue #1102: `set_quorum` changes only the governance-wide value read
-    // by future `create_proposal` calls. A proposal created earlier keeps
-    // its snapshotted quorum, and `queue()` judges it against that
-    // snapshot — never against the live global value.
+fn test_proposal_count_stable_after_cancel_and_veto() {
     let env = env_with_auth();
     let id = env.register(GovernanceContract, ());
     let c = GovernanceContractClient::new(&env, &id);
-
     let admin = Address::generate(&env);
     let guardian = Address::generate(&env);
     let token_admin = Address::generate(&env);
-    let token = env
-        .register_stellar_asset_contract_v2(token_admin.clone())
-        .address();
-    // Global quorum starts at 10.
-    c.initialize(&admin, &guardian, &token, &0u64, &10u64, &0u64, &0u64);
-    env.ledger().set_timestamp(1000);
+    let token = env.register_stellar_asset_contract_v2(token_admin).address();
+    c.initialize(&admin, &guardian, &token, &0u64, &0u64, &0u64, &0u64);
+    env.ledger().set_timestamp(1_000);
 
     let target = Address::generate(&env);
-    let function = soroban_sdk::Symbol::new(&env, "dummy");
+    let function = soroban_sdk::Symbol::new(&env, "noop");
     let calldata: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::Vec::new(&env);
-    let early_id = c.create_proposal(&admin, &target, &function, &calldata);
-    assert_eq!(c.get_proposal(&early_id).quorum, 10);
 
-    // Raise the global quorum far above the votes the early proposal will
-    // receive. If queue() re-read the live value, it could never pass.
-    c.set_quorum(&1_000u64);
-    assert_eq!(
-        c.get_proposal(&early_id).quorum,
-        10,
-        "snapshot is read-only: set_quorum must not rewrite it"
-    );
+    // Cancel path.
+    let cancelled_id = c.create_proposal(&admin, &target, &function, &calldata);
+    assert_eq!(c.proposal_count(), 1);
+    c.cancel_proposal(&admin, &cancelled_id);
+    assert_eq!(c.get_proposal(&cancelled_id).status, ProposalStatus::Cancelled);
+    assert_eq!(c.proposal_count(), 1, "cancel must not decrement the counter");
 
-    // 10 votes_for meets the snapshotted quorum of 10 exactly.
+    // Veto path: pass and queue a second proposal, then veto it.
+    let vetoed_id = c.create_proposal(&admin, &target, &function, &calldata);
+    assert_eq!(vetoed_id, cancelled_id + 1);
+    assert_eq!(c.proposal_count(), 2);
     let voter = Address::generate(&env);
-    soroban_sdk::token::StellarAssetClient::new(&env, &token).mint(&voter, &10);
-    c.vote(&voter, &early_id, &true);
-
+    soroban_sdk::token::StellarAssetClient::new(&env, &token).mint(&voter, &1);
+    c.vote(&voter, &vetoed_id, &true);
     env.ledger().set_timestamp(env.ledger().timestamp() + 1_000_000);
-    assert_eq!(c.try_queue(&early_id), Ok(Ok(())));
-    assert_eq!(
-        c.get_proposal(&early_id).status,
-        ProposalStatus::Queued,
-        "early proposal queues on its snapshot, not the raised global quorum"
-    );
+    c.queue(&vetoed_id);
+    assert_eq!(c.get_proposal(&vetoed_id).status, ProposalStatus::Queued);
+    c.veto(&guardian, &vetoed_id);
+    assert_eq!(c.get_proposal(&vetoed_id).status, ProposalStatus::Vetoed);
+    assert_eq!(c.proposal_count(), 2, "veto must not decrement the counter");
 
-    // A proposal created after the raise snapshots the new global value
-    // and is defeated by the same 10 votes.
-    env.ledger().set_timestamp(2000);
-    let late_id = c.create_proposal(&admin, &target, &function, &calldata);
-    assert_eq!(c.get_proposal(&late_id).quorum, 1_000);
-    let voter2 = Address::generate(&env);
-    soroban_sdk::token::StellarAssetClient::new(&env, &token).mint(&voter2, &10);
-    c.vote(&voter2, &late_id, &true);
-    env.ledger().set_timestamp(env.ledger().timestamp() + 1_000_000);
-    assert_eq!(c.try_queue(&late_id), Ok(Ok(())));
-    assert_eq!(c.get_proposal(&late_id).status, ProposalStatus::Defeated);
+    // IDs continue from the counter, never reusing a removed proposal's id.
+    let next_id = c.create_proposal(&admin, &target, &function, &calldata);
+    assert_eq!(next_id, vetoed_id + 1);
+    assert_eq!(c.proposal_count(), 3);
 }

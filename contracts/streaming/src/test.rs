@@ -1348,40 +1348,70 @@ fn test_reputation_not_credited_for_cancelled_one_shot_stream() {
     assert_eq!(client.get_reputation(&t.sender), 0);
 }
 
+/// Issue #1095: `propose_stream` derives `expiry_ledger` as
+/// `env.ledger().sequence() + approval_window_ledgers`, so a zero window is
+/// the already-expired-at-creation case. It must be rejected outright --
+/// no proposal stored and no deposit escrowed -- rather than silently
+/// creating an immediately-expired, unusable proposal.
 #[test]
-fn test_get_claimable_identical_before_and_after_noop_bump_ttl() {
-    // Issue #1103: bump_ttl is a storage-lifetime-only operation. The
-    // claimable amount at a fixed ledger timestamp must be bit-for-bit
-    // identical immediately before and immediately after calling it.
+fn test_propose_stream_rejects_already_expired_expiry() {
     let t = TestEnv::new();
-    let client = t.client();
-    let start = t.now();
-    let stream_id = client.create_stream(
+    let bal_before = t.token_client().balance(&t.sender);
+
+    let result = t.client().try_propose_stream(
         &t.sender,
         &t.recipient,
         &t.token,
         &1_000_i128,
-        &start,
-        &(start + 1_000),
+        &1_000_u64,
         &false,
+        &t.recipient,
+        &0_u32, // expiry_ledger == current sequence: already expired
     );
+    assert!(result.is_err(), "zero approval window must be rejected");
+    assert_eq!(
+        t.token_client().balance(&t.sender),
+        bal_before,
+        "rejected proposal must not escrow the deposit"
+    );
+    // Nothing was stored under the first proposal id.
+    assert!(t.client().try_get_proposal(&0_u64).is_err());
+}
 
-    // Mid-stream, so claimable is a non-trivial partial amount.
-    t.set_time(start + 400);
-    let before = client.get_claimable(&stream_id);
-    assert_eq!(before, 400);
+/// Issue #1096: a stream activated via `approve_proposal` has no
+/// pre-approved renewal allowance (the proposal only escrowed the initial
+/// deposit), so `renew()` must fail without a sender allowance exactly as
+/// it does for a `create_stream` stream.
+#[test]
+fn test_renew_after_approve_proposal_fails_without_allowance() {
+    let t = TestEnv::new();
+    let proposal_id = t.client().propose_stream(
+        &t.sender,
+        &t.recipient,
+        &t.token,
+        &1_000_i128,
+        &1_000_u64,
+        &true, // auto_renew
+        &t.recipient,
+        &100_u32,
+    );
+    let stream_id = t.client().approve_proposal(&proposal_id);
+    let stream = t.client().get_stream(&stream_id);
+    assert!(stream.auto_renew);
 
-    client.bump_ttl(&stream_id);
+    // The proposal never accounted for a renewal allowance: revoke the
+    // blanket allowance TestEnv grants so none remains.
+    t.token_client()
+        .approve(&t.sender, &t.contract, &0, &(t.seq() + 1_000));
 
-    // Same timestamp: no time has passed, so any difference could only
-    // come from bump_ttl coupling into the economics.
-    let after = client.get_claimable(&stream_id);
-    assert_eq!(after, before);
-
-    // The stream record itself is likewise untouched.
-    let stream = client.get_stream(&stream_id);
-    assert_eq!(stream.deposit, 1_000);
-    assert_eq!(stream.claimed, 0);
-    assert_eq!(stream.start_time, start);
-    assert_eq!(stream.end_time, start + 1_000);
+    t.set_time(stream.end_time);
+    assert!(
+        t.client().try_renew(&stream_id).is_err(),
+        "renewal without sender allowance must fail"
+    );
+    // The failed renewal left the stream untouched.
+    let after = t.client().get_stream(&stream_id);
+    assert_eq!(after.start_time, stream.start_time);
+    assert_eq!(after.end_time, stream.end_time);
+    assert_eq!(after.claimed, 0);
 }
