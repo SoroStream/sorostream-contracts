@@ -592,3 +592,32 @@ fn test_get_active_deployed_contracts_missing_info_treated_as_active() {
     // Verify the info is indeed missing.
     assert!(c.get_deployment_info(&second).is_none());
 }
+
+/// Issue #1094: an explicitly provided empty label (`Some("")`) must be
+/// reported distinguishably from no label at all (`None`) by
+/// `get_deployment_info`, rather than the two being collapsed together.
+#[test]
+fn test_deploy_empty_label_distinguished_from_no_label() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let factory_id = env.register(StreamFactory, ());
+    let c = StreamFactoryClient::new(&env, &factory_id);
+    let admin = Address::generate(&env);
+    c.initialize(&admin);
+    let wasm_hash = upload_child_wasm(&env);
+
+    let unlabelled = c.deploy_stream_contract(&admin, &wasm_hash, &fake_salt(&env, 71), &None);
+    let empty = String::from_str(&env, "");
+    let empty_labelled = c.deploy_stream_contract(
+        &admin,
+        &wasm_hash,
+        &fake_salt(&env, 72),
+        &Some(empty.clone()),
+    );
+
+    assert_eq!(c.get_deployment_info(&unlabelled).unwrap().label, None);
+    assert_eq!(
+        c.get_deployment_info(&empty_labelled).unwrap().label,
+        Some(empty)
+    );
+}
