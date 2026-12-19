@@ -428,6 +428,48 @@ mod test {
         }
     }
 
+    /// Mock implementation that records every migration forwarded to it, so a
+    /// test can confirm exactly which version strings reached the
+    /// implementation (and that rejected calls never did).
+    #[contract]
+    struct RecordingMigrationContract;
+
+    #[contractimpl]
+    impl RecordingMigrationContract {
+        pub fn migrate(env: Env, from: String, to: String) -> Result<(), MockMigrationError> {
+            let count: u32 = env
+                .storage()
+                .instance()
+                .get(&Symbol::new(&env, "mig_count"))
+                .unwrap_or(0);
+            env.storage()
+                .instance()
+                .set(&Symbol::new(&env, "mig_count"), &(count + 1));
+            env.storage()
+                .instance()
+                .set(&Symbol::new(&env, "mig_from"), &from);
+            env.storage()
+                .instance()
+                .set(&Symbol::new(&env, "mig_to"), &to);
+            Ok(())
+        }
+
+        pub fn migration_count(env: Env) -> u32 {
+            env.storage()
+                .instance()
+                .get(&Symbol::new(&env, "mig_count"))
+                .unwrap_or(0)
+        }
+
+        pub fn last_from(env: Env) -> Option<String> {
+            env.storage().instance().get(&Symbol::new(&env, "mig_from"))
+        }
+
+        pub fn last_to(env: Env) -> Option<String> {
+            env.storage().instance().get(&Symbol::new(&env, "mig_to"))
+        }
+    }
+
     fn setup() -> (Env, Address, Address, BytesN<32>) {
         let env = Env::default();
         env.mock_all_auths();

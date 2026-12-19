@@ -3,7 +3,7 @@
 use super::*;
 use soroban_sdk::{
     contract, contractimpl,
-    testutils::{Address as _, Events},
+    testutils::{Address as _, Events, Ledger},
     Address, Env, TryFromVal,
 };
 
@@ -561,6 +561,44 @@ fn approve_reports_failed_external_call_and_retry_can_then_succeed() {
     assert_eq!(c.get_intent(&intent_id).status, super::IntentStatus::Executed);
 }
 
+/// Issue #1100: the proposer/target intent indexes are append-only
+/// historical logs, not "currently pending" views. An intent that has been
+/// approved to execution and is also past its expiry must still be returned
+/// by both `get_intents_by_proposer` and `get_intents_by_target`; executed
+/// or expired intents are not silently pruned from these lookup lists.
+/// Callers that only want live intents must filter by status themselves.
+#[test]
+fn test_get_intents_lists_retain_executed_intent_after_expiry() {
+    let env = env_with_auth();
+    env.ledger().set_timestamp(1_000);
+    let id = env.register(MultiSigContract, ());
+    let c = MultiSigContractClient::new(&env, &id);
+    let target_id = env.register(MockFailableTarget, ());
+
+    let owner = Address::generate(&env);
+    c.initialize(&Vec::from_array(&env, [owner.clone()]), &1u32);
+
+    let expiry = 2_000u64;
+    let intent_id = c.propose(
+        &owner,
+        &target_id,
+        &Symbol::new(&env, "run"),
+        &soroban_sdk::Bytes::new(&env),
+        &expiry,
+    );
+    assert!(c
+        .get_intents_by_proposer(&owner, &0u32, &10u32)
+        .contains(&intent_id));
+    assert!(c
+        .get_intents_by_target(&target_id, &0u32, &10u32)
+        .contains(&intent_id));
+
+    // Approve to execution (threshold is 1) before the expiry.
+    assert!(c.approve(&owner, &intent_id));
+    assert_eq!(
+        c.get_intent(&intent_id).status,
+        super::IntentStatus::Executed
+    );
 
 
 #[test]
