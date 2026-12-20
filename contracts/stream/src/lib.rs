@@ -67,6 +67,7 @@ pub use roles::{AdminRole, RoleHolders};
 #[cfg(test)] mod issue_647_tests;
 #[cfg(test)] mod issue_763_tests;
 #[cfg(test)] mod issue_1082_tests;
+#[cfg(test)] mod issue_1181_1182_tests;
 #[cfg(test)] mod proptest_tests; // Restored property coverage for issue #806.
 // test.rs is intentionally left dormant (not wired): its 254 create_stream
 // call sites predate the CreateStreamParams struct refactor and use a
@@ -3494,7 +3495,12 @@ impl SoroStreamContract {
         Ok(())
     }
 
-    /// Updates metadata URI for a stream.
+    /// Updates the durable metadata URI for a stream.
+    ///
+    /// Stored in the persistent stream record: it never expires on its own and
+    /// only changes here (pass `None` to clear). This is the long-lived
+    /// counterpart of `update_metadata`, whose blob self-destructs after ~24
+    /// hours — see the two-mechanism note on `get_metadata` in `interface.rs`.
     pub fn update_metadata_uri(
         env: Env,
         sender: Address,
@@ -3664,6 +3670,12 @@ impl SoroStreamContract {
     }
 
     /// Releases a milestone, making its funds claimable by the recipient.
+    ///
+    /// Sender-gated streams only (`milestone_approver` must be `None`).
+    /// Emits `MilestoneReleased` — deliberately a different event name from
+    /// `approve_milestone`'s `MilestoneApproved`, so off-chain consumers can
+    /// tell the two paths apart even though both set the milestone to
+    /// `Released`.
     pub fn release_milestone(
         env: Env,
         stream_id: u64,
@@ -8460,11 +8472,19 @@ impl SoroStreamContract {
     }
 
     /// Gets the metadata URI for a stream, if set.
+    ///
+    /// Durable (persistent `Stream.options` field): no expiry, unlike the
+    /// temporary blob returned by `get_metadata`.
     pub fn get_metadata_uri(env: Env, stream_id: u64) -> Option<String> {
         load_stream(&env, stream_id).and_then(|s| s.options.metadata_uri)
     }
 
     /// Gets the temporary metadata blob for a stream, if it has not expired.
+    ///
+    /// The blob lives in temporary storage for ~24 hours (17 280 ledgers) after
+    /// each `update_metadata` call and then disappears on its own, so `None`
+    /// here means "never set or expired" — not "cleared". Use `get_metadata_uri`
+    /// for anything that must outlive that window.
     pub fn get_metadata(env: Env, stream_id: u64) -> Option<Bytes> {
         get_stream_metadata(&env, stream_id)
     }
