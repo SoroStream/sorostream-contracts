@@ -208,6 +208,18 @@ pub trait SoroStreamInterface {
     /// the same flow rate for the source's remaining duration and is funded
     /// with the source's remaining unstreamed balance rather than its original
     /// deposit, so a clone created mid-stream cannot over-pay.
+    ///
+    /// # Override semantics (issues #1174)
+    ///
+    /// `rate_override` and `duration_override` are independent and authoritative:
+    /// when *either* is supplied the clone's deposit is computed as exactly
+    /// `rate_override_or_source_rate * duration_override_or_remaining_duration`
+    /// (and only falls back to the source rate/remaining duration for the
+    /// operand that was not overridden). The source stream's own
+    /// `deposit / flow_rate` relationship is never inherited in that case, so a
+    /// clone with `rate_override = 2_500` and `duration_override = 200` is
+    /// funded with exactly `500_000` stroops regardless of the source's deposit,
+    /// with no rounding drift: `deposit == flow_rate * (end_time - start_time)`.
     fn clone_stream(
         env: Env,
         source_stream_id: u64,
@@ -217,11 +229,43 @@ pub trait SoroStreamInterface {
         rate_override: Option<i128>,
         duration_override: Option<u64>,
     ) -> Result<u64, StreamError>;
+    /// Cancels a stream outright: no continuation stream is created and the
+    /// unstreamed remainder is refunded to the sender (or refund recipient).
+    ///
+    /// Returns `()` because there is no follow-on stream to reference — the
+    /// stream id passed in is permanently `Cancelled`. Compare with
+    /// [`Self::partial_cancel_stream`], which does spawn a continuation stream
+    /// and therefore returns its id.
     fn cancel_stream(env: Env, stream_id: u64, sender: Address) -> Result<(), StreamError>;
     fn stop_stream(env: Env, stream_id: u64, caller: Address) -> Result<(), StreamError>;
     fn transfer_sender(env: Env, stream_id: u64, current_sender: Address, new_sender: Address) -> Result<(), StreamError>;
     fn transfer_recipient(env: Env, stream_id: u64, current_recipient: Address, new_recipient: Address) -> Result<(), StreamError>;
+    /// Partially cancels a stream, refunding `cancel_amount` of the unstreamed
+    /// remainder to the refund recipient and restarting the leftover balance as
+    /// a brand-new stream.
+    ///
+    /// # Return value (issue #1175)
+    ///
+    /// The returned `u64` is **the stream id of the newly created continuation
+    /// stream**, *not* a refunded token amount. Token amounts in this codebase
+    /// are `i128`; this `u64` is an id, so `Ok(id)` can be fed straight back
+    /// into `get_stream`/`withdraw`. The refunded `cancel_amount` itself is
+    /// moved out of the contract as an `i128` token transfer and reported in the
+    /// `StreamPartialCancelled` event alongside the continuation's new deposit.
+    ///
+    /// `cancel_stream` returns `()` because it creates no continuation stream;
+    /// this entry point returns `u64` because it does.
     fn partial_cancel_stream(env: Env, stream_id: u64, sender: Address, cancel_amount: i128) -> Result<u64, StreamError>;
+    /// Tops up an active stream, extending its end time by
+    /// `amount / flow_rate` seconds and increasing its deposit by the rounded
+    /// `amount`.
+    ///
+    /// `token` must equal the token the stream was created with: streams hold a
+    /// single-token deposit/claimable ledger, so topping up with a different
+    /// token would credit the stream's `deposit` and `end_time` in one asset
+    /// while the escrow, claims, and refunds settle in another. A mismatch is
+    /// rejected with [`StreamError::InvalidDuration`] *before* any transfer, so
+    /// no state or balance changes (issue #1176).
     fn top_up(env: Env, stream_id: u64, sender: Address, token: Address, amount: i128) -> Result<(), StreamError>;
 
     /// Adds funds to multiple streams atomically in a single transaction.
@@ -275,8 +319,29 @@ pub trait SoroStreamInterface {
     /// Returns up to the last 10 persisted lifecycle transitions, oldest first.
     fn get_stream_transitions(env: Env, stream_id: u64) -> Result<Vec<StreamTransition>, StreamError>;
     fn get_all_stream_ids(env: Env, start: u32, limit: u32) -> Vec<u64>;
+    /// Returns the amount the recipient could withdraw *right now*: the gross
+    /// amount accrued since the last claim **minus everything already
+    /// withdrawn** (`total_withdrawn`), capped by the deposit that is still
+    /// undistributed (issues #1178).
+    ///
+    /// This is the *net-of-claims* figure — after a partial withdrawal it drops
+    /// back to (roughly) zero and then regrows from `last_withdraw_time`.
+    /// See [`Self::get_accrued_balance`] for the gross counterpart.
     fn get_claimable(env: Env, stream_id: u64) -> Result<i128, StreamError>;
     fn get_stream_earnings_estimate(env: Env, stream_id: u64) -> Result<i128, StreamError>;
+    /// Returns the *gross* amount accrued to the stream so far, **ignoring
+    /// prior withdrawals** (issues #1178).
+    ///
+    /// Whereas [`Self::get_claimable`] answers "how much can I take out now?"
+    /// (net of `total_withdrawn`, measured from `last_withdraw_time`), this
+    /// answers "how much has vested overall?" (measured from `start_time`).
+    /// The two agree exactly until the first withdrawal, after which — as long
+    /// as the escrow cap has not bound — `get_accrued_balance == get_claimable
+    /// + total_withdrawn`. The result is still capped by the deposit that is
+    /// still undistributed (`deposit - total_withdrawn`) so it can never
+    /// promise more than the escrow can still pay out; streams that are neither
+    /// `Active` nor `Paused` return `0`. `recipient` is accepted for interface
+    /// compatibility and is not used — accrual is a property of the stream.
     fn get_accrued_balance(env: Env, stream_id: u64, recipient: Address) -> Result<i128, StreamError>;
     fn is_participant(env: Env, stream_id: u64, address: Address) -> Result<bool, StreamError>;
     fn get_streams_by_sender(env: Env, sender: Address, start: u32, limit: u32) -> Vec<Stream>;
