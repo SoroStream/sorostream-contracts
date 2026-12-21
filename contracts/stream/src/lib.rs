@@ -74,6 +74,9 @@ pub use roles::{AdminRole, RoleHolders};
 // longer accepts. Wiring it in without a full rewrite does not compile; see
 // TEST_MODULES.md.
 #[cfg(test)] mod testnet_integration_tests;
+#[cfg(test)] mod issue_tag_empty_string_tests;        // empty-string tag vs None-cleared: no collision
+#[cfg(test)] mod issue_pause_resume_exact_endtime_tests; // resume end_time exact across N cycles
+#[cfg(test)] mod issue_mark_expired_active_index_tests;  // both active views consistent after mark_expired
 
 use soroban_sdk::{
     contract, contractimpl, token, Address, Bytes, BytesN, Env, String, Vec, Symbol, IntoVal,
@@ -169,6 +172,21 @@ use storage::{
 // ── Helper: checked multiply ──────────────────────────────────────────────────
 fn checked_flow_amount(flow_rate: i128, elapsed: u64) -> Result<i128, StreamError> {
     flow_rate.checked_mul(elapsed as i128).ok_or(StreamError::Overflow)
+}
+
+/// Maximum number of collision-retry attempts performed by `create_stream`
+/// when the derived stream ID already exists.
+///
+/// Exposed at crate visibility so tests can pin the retry bound alongside the
+/// retry derivation formula (see `derive_retry_id`).
+pub(crate) const MAX_ID_RETRIES: u32 = 10;
+
+/// Derives the perturbed stream ID used on retry `retry` of `create_stream`.
+///
+/// The retry perturbation is `nonce ^ ((retry as u64) << 32)`, mirroring the
+/// collision-retry pattern documented in `clone_stream_code.rs`.
+pub(crate) fn derive_retry_id(nonce: u64, retry: u32) -> u64 {
+    nonce ^ ((retry as u64) << 32)
 }
 
 pub(crate) const MAX_STREAM_DURATION_SECONDS: u64 = 100 * 365 * 24 * 60 * 60;

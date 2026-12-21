@@ -34,6 +34,42 @@ fn owner_management_methods_preserve_their_invariants() {
 }
 
 #[test]
+fn add_owner_rejects_a_duplicate_of_an_address_added_at_runtime() {
+    // Issue #1047: extends owner_management_methods_preserve_their_invariants
+    // to the harder case — the duplicate rejection must also apply to
+    // addresses that joined the owner set via a successful add_owner call,
+    // not just to the initial owners from initialize(). Otherwise a bug in
+    // the post-add bookkeeping could let the owner set grow past its true
+    // size and silently violate the threshold invariant.
+    let (env, contract_id, _, _) = setup();
+    let client = MultiSigContractClient::new(&env, &contract_id);
+
+    let new_owner = Address::generate(&env);
+    assert!(
+        !client.is_owner(&new_owner),
+        "test precondition: the candidate must start outside the owner set"
+    );
+
+    // First add succeeds, so the candidate is now an owner.
+    client.add_owner(&new_owner);
+    assert!(client.is_owner(&new_owner));
+    let owners_after_first_add = client.get_owners();
+    let owner_count_after_first_add = client.owner_count();
+
+    // Re-adding the same address must be rejected with OwnerAlreadyExists.
+    assert_eq!(
+        client.try_add_owner(&new_owner),
+        Err(Ok(MultiSigError::OwnerAlreadyExists)),
+        "an address that just became an owner cannot be added again"
+    );
+
+    // Set and count are unchanged by the failed call: the rejection path
+    // must not mutate any owner-tracking state.
+    assert_eq!(client.get_owners(), owners_after_first_add);
+    assert_eq!(client.owner_count(), owner_count_after_first_add);
+}
+
+#[test]
 fn single_owner_threshold_cannot_exceed_one() {
     let env = Env::default();
     let contract_id = env.register(MultiSigContract, ());
@@ -199,6 +235,40 @@ fn sequential_removals_keep_owner_slots_consistent() {
     client.add_owner(&a);
     assert_eq!(client.get_owners(), vec![&env, d.clone(), e.clone(), a.clone()]);
     assert_eq!(client.owner_count(), 3);
+}
+
+// ── #1046: swap-and-pop compaction in remove_owner_storage ─────────────────
+
+#[test]
+fn removing_non_last_owner_compacts_slots_without_changing_behavior() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(MultiSigContract, ());
+    let client = MultiSigContractClient::new(&env, &contract_id);
+
+    let a = Address::generate(&env);
+    let b = Address::generate(&env);
+    let c = Address::generate(&env);
+    let d = Address::generate(&env);
+    client.initialize(&vec![&env, a.clone(), b.clone(), c.clone(), d.clone()], &2);
+
+    // Remove a non-last owner (slot 1). The last owner (`d`) is read from
+    // its slot and swapped into the vacated slot.
+    client.remove_owner(&b);
+
+    assert_eq!(client.get_owners(), vec![&env, a.clone(), d.clone(), c.clone()]);
+    assert_eq!(client.owner_count(), 3);
+    assert!(!client.is_owner(&b));
+    assert!(client.is_owner(&a));
+    assert!(client.is_owner(&c));
+    assert!(client.is_owner(&d));
+
+    // The moved owner is still a fully functional owner: it can be removed
+    // and the remaining slots stay dense.
+    client.remove_owner(&d);
+    assert_eq!(client.get_owners(), vec![&env, a.clone(), c.clone()]);
+    assert_eq!(client.owner_count(), 2);
+    assert!(!client.is_owner(&d));
 }
 
 // ── #940: a self-targeting `add_owner` intent through propose() + approve() ─

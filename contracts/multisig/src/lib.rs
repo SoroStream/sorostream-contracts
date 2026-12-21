@@ -147,7 +147,7 @@ fn remove_owner_storage(env: &Env, addr: &Address) {
             if i != last {
                 let last_addr: Address = env.storage().persistent()
                     .get(&owner_slot_key(env, last))
-                    .unwrap();
+                    .expect("owner slot invariant violated");
                 env.storage().persistent().set(&owner_slot_key(env, i), &last_addr);
                 env.events().publish(
                     (Symbol::new(env, "OwnerSlotChanged"), last_addr),

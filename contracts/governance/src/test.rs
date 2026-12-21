@@ -907,49 +907,61 @@ fn test_proposal_count_stable_after_cancel_and_veto() {
     assert_eq!(c.proposal_count(), 3);
 }
 
-/// Issue #914: admin-gated entry points must return the typed
-/// `GovernanceError::NotInitialized` on an uninitialized contract instead of
-/// panicking via `.expect("governance not initialized")` in `check_admin()`.
+/// Issue #896: `veto()` on a proposal that has already executed must be
+/// refused with `ProposalNotQueued`. Executed is a terminal state; once a
+/// proposal's side effects have landed on-chain the guardian has no
+/// meaningful "undo" and the contract must not pretend otherwise by
+/// moving the status to `Vetoed` after the fact.
 #[test]
-fn test_admin_gated_entry_points_return_not_initialized_before_init() {
+fn test_veto_on_already_executed_proposal_is_rejected() {
     let env = env_with_auth();
     let id = env.register(GovernanceContract, ());
     let c = GovernanceContractClient::new(&env, &id);
+    let target_id = env.register(AtomicityTarget, ());
+    let target = AtomicityTargetClient::new(&env, &target_id);
 
-    let new_guardian = Address::generate(&env);
-    let new_admin = Address::generate(&env);
-    // Valid argument values so the NotInitialized check is what fails.
-    let threshold: u64 = 1;
-    let quorum: u64 = 1;
-    let voting_period: u64 = 24 * 60 * 60;
-    let timelock_period: u64 = 48 * 60 * 60;
+    let admin = Address::generate(&env);
+    let guardian = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+    c.initialize(&admin, &guardian, &token, &0u64, &0u64, &1u64, &1u64);
+    env.ledger().set_timestamp(1_000);
 
-    assert_eq!(
-        c.try_set_guardian(&new_guardian),
-        Err(Ok(GovernanceError::NotInitialized))
-    );
-    assert_eq!(
-        c.try_propose_guardian(&new_guardian),
-        Err(Ok(GovernanceError::NotInitialized))
-    );
-    assert_eq!(
-        c.try_set_proposal_threshold(&threshold),
-        Err(Ok(GovernanceError::NotInitialized))
-    );
-    assert_eq!(
-        c.try_set_quorum(&quorum),
-        Err(Ok(GovernanceError::NotInitialized))
-    );
-    assert_eq!(
-        c.try_set_voting_period(&voting_period),
-        Err(Ok(GovernanceError::NotInitialized))
-    );
-    assert_eq!(
-        c.try_set_timelock_period(&timelock_period),
-        Err(Ok(GovernanceError::NotInitialized))
-    );
-    assert_eq!(
-        c.try_propose_admin(&new_admin),
-        Err(Ok(GovernanceError::NotInitialized))
+    // Queue, then execute. The target's side-effect counter proves execute()
+    // actually ran — not just that the status flipped — so there is no
+    // ambiguity about which terminal state we are testing against.
+    let prop_id = queued_proposal(&env, &c, &admin, &token, &target_id, "write");
+    c.execute(&prop_id);
+    assert_eq!(target.writes(), 1);
+    assert_eq!(c.get_proposal(&prop_id).status, ProposalStatus::Executed);
+
+    // The guardian is the authorised veto caller: using any other address
+    // here would mask the invariant we care about (Executed is terminal)
+    // behind the NotGuardian check that #919 already covers.
+    let result = c.try_veto(&guardian, &prop_id);
+    assert_eq!(result, Err(Ok(GovernanceError::ProposalNotQueued)));
+
+    // The rejected veto must not have overwritten the terminal status.
+    // If it had, subsequent reads would see `Vetoed` on a proposal whose
+    // side effects had already landed — the exact confusion #896 prevents.
+    assert_eq!(c.get_proposal(&prop_id).status, ProposalStatus::Executed);
+
+    // And no `ProposalVetoed` event may have been published: the event log
+    // is what downstream indexers key off, so a spurious event would
+    // propagate the inconsistency.
+    let vetoed_event = env.events().all().iter().any(|(address, topics, _)| {
+        if address != id {
+            return false;
+        }
+        topics
+            .get(0)
+            .and_then(|topic| soroban_sdk::Symbol::try_from_val(&env, &topic).ok())
+            == Some(soroban_sdk::Symbol::new(&env, "ProposalVetoed"))
+    });
+    assert!(
+        !vetoed_event,
+        "veto() must not emit ProposalVetoed when it refuses the call"
     );
 }

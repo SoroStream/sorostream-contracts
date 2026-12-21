@@ -1494,3 +1494,79 @@ fn test_renew_after_approve_proposal_fails_without_allowance() {
     assert_eq!(after.end_time, stream.end_time);
     assert_eq!(after.claimed, 0);
 }
+
+// ── Issue #897: missing stream_id returns typed StreamNotFound errors ────────
+
+/// `get_claimable` on an unknown stream id must return
+/// `StreamingError::StreamNotFound` rather than panicking.
+#[test]
+fn test_get_claimable_missing_stream_returns_stream_not_found() {
+    let t = TestEnv::new();
+    assert!(matches!(
+        t.client().try_get_claimable(&42),
+        Err(Ok(StreamingError::StreamNotFound)),
+    ));
+}
+
+/// `claim` on an unknown stream id must return
+/// `StreamingError::StreamNotFound` rather than panicking.
+#[test]
+fn test_claim_missing_stream_returns_stream_not_found() {
+    let t = TestEnv::new();
+    assert!(matches!(
+        t.client().try_claim(&42),
+        Err(Ok(StreamingError::StreamNotFound)),
+    ));
+}
+
+/// `cancel` on an unknown stream id must return
+/// `StreamingError::StreamNotFound` rather than panicking.
+#[test]
+fn test_cancel_missing_stream_returns_stream_not_found() {
+    let t = TestEnv::new();
+    assert!(matches!(
+        t.client().try_cancel(&42),
+        Err(Ok(StreamingError::StreamNotFound)),
+    ));
+}
+
+/// `renew` on an unknown stream id must return
+/// `StreamingError::StreamNotFound` rather than panicking.
+#[test]
+fn test_renew_missing_stream_returns_stream_not_found() {
+    let t = TestEnv::new();
+    assert!(matches!(
+        t.client().try_renew(&42),
+        Err(Ok(StreamingError::StreamNotFound)),
+    ));
+}
+
+/// Valid stream ids still behave as before for all four entry points.
+#[test]
+fn test_valid_stream_entry_points_unchanged() {
+    let t = TestEnv::new();
+    let client = t.client();
+    let start = t.now();
+    let end = start + 1_000;
+
+    let stream_id = client.create_stream(
+        &t.sender,
+        &t.recipient,
+        &t.token,
+        &1_000_i128,
+        &start,
+        &end,
+        &true,
+    );
+
+    t.set_time(start + 500);
+    assert_eq!(client.try_get_claimable(&stream_id), Ok(Ok(500)));
+    assert_eq!(client.try_claim(&stream_id), Ok(Ok(500)));
+
+    t.approve_renewals(&t.sender, 1_000);
+    t.set_time(end);
+    assert!(client.try_renew(&stream_id).is_ok());
+
+    t.set_time(end + 300);
+    assert!(client.try_cancel(&stream_id).is_ok());
+}
