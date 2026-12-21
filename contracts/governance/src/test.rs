@@ -7,6 +7,7 @@ use soroban_sdk::{
     testutils::{Address as _, Events, Ledger},
     Address, Env, IntoVal, TryFromVal,
 };
+use sorostream_treasury::{TreasuryContract, TreasuryContractClient};
 
 fn env_with_auth() -> Env {
     let env = Env::default();

@@ -169,8 +169,47 @@ pub trait SoroStreamInterface {
     /// Returns whether a recipient is on the allowlist.
     fn is_recipient_allowed(env: Env, recipient: Address) -> bool;
 
+    /// Attaches an ephemeral metadata blob to a stream (see `get_metadata`
+    /// for why this is separate from the metadata URI).
+    ///
+    /// The blob is written to Soroban **temporary** storage with a TTL of
+    /// 17 280 ledgers (~24 hours at 5 s/ledger) and is capped at 256 bytes.
+    /// Each call restarts the window. Once it elapses the blob is gone on its
+    /// own: there is no explicit clear, and `get_metadata` simply reports
+    /// `None`. Intended for short-lived context that consumers should stop
+    /// reading after a day (invoice references, session hints, ops notes).
     fn update_metadata(env: Env, sender: Address, stream_id: u64, metadata: Bytes) -> Result<(), StreamError>;
-    /// Returns the temporary metadata blob attached to a stream, if it has not expired.
+    /// Returns the temporary metadata blob attached to a stream, or `None` if
+    /// it was never set or its ~24-hour window has elapsed.
+    ///
+    /// # Why does the contract have two metadata mechanisms?
+    ///
+    /// SoroStream deliberately keeps two parallel, differently-expiring
+    /// metadata channels, because they answer different questions:
+    ///
+    /// * **`get_metadata` / `update_metadata` — ephemeral blob.** A
+    ///   256-byte payload in *temporary* storage that self-destructs after
+    ///   ~24 hours (17 280 ledgers). It is never written into the stream
+    ///   record, so it costs no persistent rent while alive and needs no
+    ///   cleanup: expiry *is* the lifecycle. The contract cannot extend it
+    ///   past the window — re-attaching restarts the 24 hours. This is the
+    ///   right channel for data whose absence after a day is meaningful
+    ///   (a "pending invoice" flag that must not be trusted a week later).
+    ///
+    /// * **`get_metadata_uri` / `update_metadata_uri` — durable pointer.**
+    ///   An `Option<String>` (≤ 128 bytes) stored inside the persistent
+    ///   `Stream.options` record. It never expires; it changes only when the
+    ///   sender changes it, and it survives TTL bumps, pauses, and renewals
+    ///   for as long as the stream record exists. This is the right channel
+    ///   for stable off-chain pointers (IPFS/Arweave/HTTPS URLs) that an
+    ///   indexer must resolve for the stream's whole life.
+    ///
+    /// Consequences integrators must code against: `get_metadata` returning
+    /// `None` after ~24 h is **normal expiry, not an error or a clear** —
+    /// re-read `get_metadata_uri` for anything durable; and a non-`None`
+    /// `get_metadata` is only as fresh as the last `update_metadata` call,
+    /// never older than 24 hours. The two channels are independent: writing
+    /// one never reads, writes, or invalidates the other.
     fn get_metadata(env: Env, stream_id: u64) -> Option<Bytes>;
     fn cancel_auto_renew(env: Env, sender: Address, stream_id: u64) -> Result<(), StreamError>;
 
@@ -516,9 +555,36 @@ pub trait SoroStreamInterface {
     fn remove_token_fee_tier(env: Env, admin: Address, token: Address) -> Result<(), StreamError>;
     fn get_token_fee_tier(env: Env, token: Address) -> u32;
 
+    /// Returns the durable metadata URI attached to a stream, if one is set.
+    ///
+    /// Unlike `get_metadata` (the ~24-hour temporary blob), this value is part
+    /// of the persistent `Stream.options` record: it never expires on its own
+    /// and only changes when the sender calls `update_metadata_uri`. See the
+    /// "Why does the contract have two metadata mechanisms?" note on
+    /// `get_metadata`.
     fn get_metadata_uri(env: Env, stream_id: u64) -> Option<String>;
+    /// Sets, replaces (`Some`) or clears (`None`) the durable metadata URI.
+    ///
+    /// Stored in the persistent stream record with no expiry — `None` passed
+    /// here is the only way the URI disappears. Distinct from `update_metadata`,
+    /// whose blob self-destructs after ~24 hours.
     fn update_metadata_uri(env: Env, stream_id: u64, sender: Address, new_uri: Option<String>) -> Result<(), StreamError>;
+    /// Releases one milestone on a sender-gated stream, making its funds
+    /// claimable. Requires `milestone_approver` to be unset (`None`); streams
+    /// gated by an approver must use `approve_milestone` instead.
+    ///
+    /// Emits the distinctly-named `MilestoneReleased` event — never
+    /// `MilestoneApproved` — so indexers can tell "released by the sender"
+    /// apart from "approved by the oracle/multisig approver" even though both
+    /// transitions leave the milestone in the same `Released` state.
     fn release_milestone(env: Env, stream_id: u64, milestone_index: u32, sender: Address) -> Result<(), StreamError>;
+    /// Approves one pending milestone on an approver-gated stream (the
+    /// configured `milestone_approver` only).
+    ///
+    /// Emits the distinctly-named `MilestoneApproved` event — never
+    /// `MilestoneReleased` — so indexers can tell "the approver signed this
+    /// milestone off" apart from "the sender released it", even though both
+    /// transitions leave the milestone in the same `Released` state.
     fn approve_milestone(env: Env, stream_id: u64, milestone_id: u32, approver: Address) -> Result<(), StreamError>;
 
     fn set_delegate(env: Env, sender: Address, stream_id: u64, delegate: Address) -> Result<(), StreamError>;
