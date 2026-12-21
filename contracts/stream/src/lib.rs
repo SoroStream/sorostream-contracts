@@ -68,6 +68,10 @@ pub use roles::{AdminRole, RoleHolders};
 #[cfg(test)] mod issue_763_tests;
 #[cfg(test)] mod issue_1082_tests;
 #[cfg(test)] mod proptest_tests; // Restored property coverage for issue #806.
+#[cfg(test)] mod issue_629_tests; // feat/629-fee-timelock-clear
+#[cfg(test)] mod issue_630_tests; // feat/630-batch-topup-token-mismatch
+#[cfg(test)] mod issue_631_tests; // feat/631-sweep-expired-mixed-batch
+#[cfg(test)] mod issue_632_tests; // feat/632-max-deposit-topup-cap
 // test.rs is intentionally left dormant (not wired): its 254 create_stream
 // call sites predate the CreateStreamParams struct refactor and use a
 // flattened-argument calling convention the current contract signature no
