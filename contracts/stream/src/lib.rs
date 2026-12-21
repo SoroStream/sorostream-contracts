@@ -67,6 +67,7 @@ pub use roles::{AdminRole, RoleHolders};
 #[cfg(test)] mod issue_647_tests;
 #[cfg(test)] mod issue_763_tests;
 #[cfg(test)] mod issue_1082_tests;
+#[cfg(test)] mod issue_1174_1175_1176_1178_tests;
 #[cfg(test)] mod proptest_tests; // Restored property coverage for issue #806.
 #[cfg(test)] mod issue_629_tests; // feat/629-fee-timelock-clear
 #[cfg(test)] mod issue_630_tests; // feat/630-batch-topup-token-mismatch
@@ -1433,6 +1434,20 @@ impl SoroStreamContract {
     /// - `token_override`: optional new token (`None` = keep source's).
     /// - `rate_override`: optional new flow rate in stroops/second.
     /// - `duration_override`: optional new duration in seconds.
+    ///
+    /// # Override semantics (issue #1174)
+    ///
+    /// The overrides are independent and authoritative.  When *either* is
+    /// supplied, the clone's deposit is computed as exactly
+    /// `effective_rate * effective_duration` (each operand falling back to the
+    /// source rate / remaining duration only when its own override is `None`),
+    /// and the source's `deposit / flow_rate` relationship is not inherited.
+    /// So `rate_override = 2_500` together with `duration_override = 200`
+    /// yields `deposit = 500_000` and `end_time - start_time = 200` exactly —
+    /// `deposit == flow_rate * (end_time - start_time)` holds with no silent
+    /// rounding drift.  A pure clone (both overrides `None`) instead keeps the
+    /// source rate for the remaining duration and is funded with the remaining
+    /// unstreamed balance.
     ///
     /// # Returns
     /// The ID of the newly created stream.
@@ -5905,6 +5920,23 @@ impl SoroStreamContract {
 
     /// Partially cancels an active stream by reclaiming `cancel_amount` from the unstreamed
     /// remainder.
+    /// Partially cancels a stream: refunds `cancel_amount` of the unstreamed
+    /// remainder to the refund recipient and restarts the leftover balance as
+    /// a brand-new stream.
+    ///
+    /// # Return value (issue #1175)
+    ///
+    /// Returns the **stream id of the newly created continuation stream**, not
+    /// a refunded token amount.  Token amounts elsewhere in this codebase are
+    /// `i128`; this `u64` is an id, so `Ok(id)` feeds straight back into
+    /// `get_stream` / `withdraw`.  The refunded `cancel_amount` leaves the
+    /// contract as an `i128` token transfer and is reported by the
+    /// `StreamPartialCancelled` event together with the continuation's new
+    /// deposit.
+    ///
+    /// This is why `partial_cancel_stream` returns `u64` while `cancel_stream`
+    /// returns `()`: cancellation alone creates no follow-on stream to refer
+    /// to, whereas a partial cancellation does.
     pub fn partial_cancel_stream(
         env: Env,
         stream_id: u64,
@@ -6052,6 +6084,16 @@ impl SoroStreamContract {
     }
 
     /// Adds more tokens to an existing stream, extending its end time proportionally.
+    ///
+    /// # Token identity (issue #1176)
+    ///
+    /// `token` must equal the token the stream was created with.  A stream's
+    /// deposit, claimable balance, escrow, and refunds all settle in that one
+    /// asset, so accepting a different token here would credit `deposit` and
+    /// `end_time` in one asset while every later transfer uses the other.  The
+    /// mismatch is rejected with `StreamError::InvalidDuration` before any
+    /// token transfer or state write, leaving balances, `deposit`, and
+    /// `end_time` untouched.
     pub fn top_up(
         env: Env,
         stream_id: u64,
@@ -6995,6 +7037,14 @@ impl SoroStreamContract {
 
     /// Returns the amount of tokens currently claimable by the recipient.
     ///
+    /// # Net-of-claims, not gross accrual (issue #1178)
+    ///
+    /// This is the *net* figure: the amount accrued since `last_withdraw_time`
+    /// **minus everything already withdrawn**, capped by the deposit still
+    /// undistributed.  After a withdrawal it drops back to (about) zero and
+    /// regrows from `last_withdraw_time`.  Use [`Self::get_accrued_balance`]
+    /// for the gross amount, which ignores prior withdrawals.
+    ///
     /// # Issue #13 — Cliff enforcement
     /// Returns `0` if the current ledger timestamp is strictly before `cliff_time`.
     /// Once `cliff_time` is reached, the full linear progression from `start_time`
@@ -7170,6 +7220,15 @@ impl SoroStreamContract {
     }
 
     /// Returns the total amount accrued to a stream so far, ignoring prior withdrawals.
+    ///
+    /// # Gross accrual, not net-of-claims (issue #1178)
+    ///
+    /// [`Self::get_claimable`] answers "how much can the recipient withdraw
+    /// now?" (measured from `last_withdraw_time`, net of `total_withdrawn`);
+    /// this answers "how much has vested overall?" (measured from
+    /// `start_time`).  The two are equal until the first withdrawal, after
+    /// which — while the escrow cap has not bound —
+    /// `get_accrued_balance == get_claimable + total_withdrawn`.
     ///
     /// Unlike [`Self::get_claimable`], this reports the gross accrued value: prior
     /// withdrawals are not subtracted, the result is only capped by the deposit that
