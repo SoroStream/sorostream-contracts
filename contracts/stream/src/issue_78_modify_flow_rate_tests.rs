@@ -295,3 +295,37 @@ fn modify_flow_rate_emits_event() {
     }
     assert!(found, "FlowRateModified event not emitted");
 }
+
+#[test]
+fn modify_flow_rate_return_value_exact_division() {
+    // remaining = 600_000, new_rate = 2_000 → 600_000 / 2_000 = 300 exactly → end = 400 + 300 = 700
+    let t = setup();
+    let c = client(&t);
+    let id = create(&t, &c);
+
+    t.env.ledger().set_timestamp(400);
+    let new_end: u64 = c.modify_flow_rate(&id, &t.sender, &2_000i128);
+
+    assert_eq!(new_end, 700, "exact division: returned end_time should be 700");
+    assert_eq!(
+        c.get_stream(&id).end_time, 700,
+        "exact division: stream end_time should be stored as 700"
+    );
+}
+
+#[test]
+fn modify_flow_rate_return_value_ceiling_division() {
+    // remaining = 600_000, new_rate = 7_000 → 600_000 / 7_000 = 85 rem 5_000 → ceil = 86 → end = 400 + 86 = 486
+    let t = setup();
+    let c = client(&t);
+    let id = create(&t, &c);
+
+    t.env.ledger().set_timestamp(400);
+    let new_end: u64 = c.modify_flow_rate(&id, &t.sender, &7_000i128);
+
+    assert_eq!(new_end, 486, "ceiling division: returned end_time should be 486");
+    assert_eq!(
+        c.get_stream(&id).end_time, 486,
+        "ceiling division: stream end_time should be stored as 486"
+    );
+}

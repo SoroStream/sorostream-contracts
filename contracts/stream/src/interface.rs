@@ -246,21 +246,49 @@ pub trait SoroStreamInterface {
     
     /// Updates the token-per-second flow rate of an active stream.
     ///
-    /// Only the stream's sender may call this.  The recipient's currently-accrued
-    /// balance is settled at the current flow rate before the new rate is applied.
-    /// The stream's remaining deposit and end time are adjusted to maintain the
-    /// intended total amount, ensuring the recipient receives exactly the promised
-    /// total over the adjusted remaining duration.
+    /// Unlike [`SoroStreamInterface::modify_flow_rate`], this function does **not**
+    /// immediately transfer accrued tokens to the recipient. It settles the accrued
+    /// balance internally — advancing `total_withdrawn` and `last_withdraw_time`
+    /// without performing a token transfer — then adjusts `deposit` and `end_time`
+    /// so the remaining balance streams at the new rate. Use this for mid-stream
+    /// budget adjustments that should not trigger a recipient payout.
+    ///
+    /// Returns `()` on success.
     ///
     /// # Errors
     /// - `StreamNotFound` — stream does not exist.
     /// - `NotSender` — caller is not the stream sender.
     /// - `StreamNotActive` — stream is not in Active state.
-    /// - `ZeroFlowRate` — the calculated new flow rate is zero.
-    /// - `InsufficientBalance` — insufficient remaining balance to support the new rate until end_time.
+    /// - `ZeroFlowRate` — `new_rate` is zero or negative.
+    /// - `InsufficientBalance` — insufficient remaining balance for the new rate.
     /// - `Overflow` — arithmetic overflow during calculations.
     fn update_stream_rate(env: Env, stream_id: u64, sender: Address, new_rate: i128) -> Result<(), StreamError>;
     fn update_stream(env: Env, stream_id: u64, new_flow_rate: i128, new_end_time: u64) -> Result<(), StreamError>;
+    /// Modifies the flow rate of an active linear stream and **immediately pays
+    /// the recipient** their accrued balance at the old rate.
+    ///
+    /// Unlike [`SoroStreamInterface::update_stream_rate`], which settles accrued
+    /// tokens internally without a token transfer, this function transfers the
+    /// entire accrued balance to the recipient (less the protocol fee) at the
+    /// moment of the rate change, then recalculates `end_time` from the
+    /// remaining balance.
+    ///
+    /// Returns the new `end_time` as a `u64`:
+    ///
+    /// ```text
+    /// new_end_time = now + ceil(remaining_balance / new_flow_rate)
+    /// ```
+    ///
+    /// # Errors
+    /// - `NotSender` — `sender` is not the stream's sender.
+    /// - `StreamNotActive` — the stream is not active or has already reached its end time.
+    /// - `InvalidParameter` — the stream is not a plain linear stream (step vesting,
+    ///   milestones, a non-linear curve, or withdrawal steps are incompatible).
+    /// - `InvalidCliff` — the cliff has not been reached yet.
+    /// - `StreamLocked` — withdrawals are still locked (`lock_until`).
+    /// - `ZeroFlowRate` / `Overflow` — invalid new rate.
+    /// - `ZeroAmount` — no balance remains to stream after settlement.
+    /// - `DurationExceedsMax` — the recalculated duration exceeds the maximum.
     fn modify_flow_rate(env: Env, stream_id: u64, sender: Address, new_flow_rate: i128) -> Result<u64, StreamError>;
     
     fn recipient_terminate(env: Env, stream_id: u64, recipient: Address) -> Result<(), StreamError>;
