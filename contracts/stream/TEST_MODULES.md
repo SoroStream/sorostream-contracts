@@ -71,6 +71,8 @@ This inventory records the current state. The dormant-file history prompted issu
 | `issue_1082_tests.rs` | Wired |
 | `issue_1174_1175_1176_1178_tests.rs` | Wired |
 | `issue_815_admin_uninitialized_tests.rs` | Wired |
+| `issue_batch_cancel_streams_tests.rs` | Wired |
+| `issue_fee_exempt_collected_tests.rs` | Wired |
 | `lifecycle_integration_tests.rs` | Dormant |
 | `new_sender_cap_tests.rs` | Wired |
 | `oracle_rate_adjustment_tests.rs` | Dormant |

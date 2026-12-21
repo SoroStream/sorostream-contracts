@@ -8246,6 +8246,100 @@ impl SoroStreamContract {
         Ok(results)
     }
 
+    /// Cancels all currently active streams for a sender, capped at 20 entries.
+    ///
+    /// Fetches the sender's active stream index, takes at most the first 20
+    /// entries in insertion order, and cancels them atomically. Any stream that
+    /// is Paused is included. Streams beyond the 20-entry cap remain Active
+    /// and can be claimed or cancelled afterward.
+    ///
+    /// # Errors
+    /// - `ContractPaused` — contract is under emergency pause.
+    /// - `BatchLengthMismatch` — no active streams exist for the sender.
+    pub fn batch_cancel_streams(
+        env: Env,
+        sender: Address,
+    ) -> Result<Vec<Result<(), StreamError>>, StreamError> {
+        ensure_not_paused(&env)?;
+        reject_reentrant_call(&env)?;
+        sender.require_auth();
+
+        // Collect up to 20 active stream IDs for this sender.
+        let all_ids = get_active_ids_by_sender(&env, &sender);
+        let cap: u32 = 20;
+        let count = all_ids.len().min(cap);
+
+        if count == 0 {
+            return Err(StreamError::BatchLengthMismatch);
+        }
+
+        let mut selected: Vec<u64> = Vec::new(&env);
+        for i in 0..count {
+            selected.push_back(all_ids.get_unchecked(i));
+        }
+
+        let mut results: Vec<Result<(), StreamError>> = Vec::new(&env);
+        let now = env.ledger().timestamp();
+
+        for stream_id in selected.iter() {
+            let stream = match load_stream(&env, stream_id) {
+                Some(s) => s,
+                None => {
+                    results.push_back(Err(StreamError::StreamNotFound));
+                    continue;
+                }
+            };
+
+            if stream.status != StreamStatus::Active && stream.status != StreamStatus::Paused {
+                results.push_back(Err(StreamError::StreamNotActive));
+                continue;
+            }
+
+            let recipient_amount = vesting_math::compute_earned(
+                stream.flow_rate,
+                now,
+                stream.end_time,
+                stream.last_withdraw_time,
+            )
+            .unwrap_or(0);
+
+            let available = stream.deposit.saturating_sub(stream.options.total_withdrawn);
+            let recipient_amount = recipient_amount.min(available);
+            let refund_amount = available.saturating_sub(recipient_amount);
+
+            if stream.status == StreamStatus::Active {
+                decrement_active_stream_count(&env);
+                decrement_token_stream_count(&env, &stream.token);
+                decrement_sender_active_count(&env, &stream.sender);
+            }
+
+            remove_stream(&env, stream_id);
+            unindex_by_sender(&env, &stream.sender, stream_id);
+            unindex_by_recipient(&env, &stream.recipient, stream_id);
+
+            let token_client = token::Client::new(&env, &stream.token);
+            if recipient_amount > 0 {
+                token_client.transfer(
+                    &env.current_contract_address(),
+                    &stream.recipient,
+                    &recipient_amount,
+                );
+            }
+            if refund_amount > 0 {
+                token_client.transfer(
+                    &env.current_contract_address(),
+                    &stream.sender,
+                    &refund_amount,
+                );
+            }
+
+            events::stream_cancelled(&env, stream_id, &stream.sender, refund_amount, recipient_amount);
+            results.push_back(Ok(()));
+        }
+
+        Ok(results)
+    }
+
     /// Proposes a protocol fee change in basis points (100 bps = 1%).
     ///
     /// The fee remains unchanged until the 48-hour timelock expires and
