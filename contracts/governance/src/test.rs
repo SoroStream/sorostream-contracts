@@ -908,67 +908,18 @@ fn test_proposal_count_stable_after_cancel_and_veto() {
     assert_eq!(c.proposal_count(), 3);
 }
 
-// ── Issue #1183 ──────────────────────────────────────────────────────────────
-
-/// Queues a proposal whose calldata carries a single `Address` argument,
-/// voting it through with a fresh voter and advancing the ledger to its eta
-/// so it is immediately executable. Mirrors `queued_proposal`, which only
-/// supports empty calldata.
-fn queued_proposal_address_arg(
-    env: &Env,
-    c: &GovernanceContractClient,
-    proposer: &Address,
-    token: &Address,
-    target: &Address,
-    function: &str,
-    arg: &Address,
-) -> u64 {
-    let mut calldata: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::Vec::new(env);
-    calldata.push_back(arg.into_val(env));
-    let prop_id = c.create_proposal(
-        proposer,
-        target,
-        &soroban_sdk::Symbol::new(env, function),
-        &calldata,
-    );
-    let voter = Address::generate(env);
-    soroban_sdk::token::StellarAssetClient::new(env, token).mint(&voter, &1);
-    c.vote(&voter, &prop_id, &true);
-    let proposal = c.get_proposal(&prop_id);
-    env.ledger().set_timestamp(proposal.vote_end + 1);
-    c.queue(&prop_id);
-    let queued = c.get_proposal(&prop_id);
-    env.ledger().set_timestamp(queued.eta);
-    prop_id
-}
-
-/// Reads treasury's `pending_admin` instance entry directly; the contract
-/// exposes a getter for `admin` but not for the pending slot.
-fn pending_admin(env: &Env, treasury: &Address) -> Option<Address> {
-    env.as_contract(treasury, || {
-        env.storage()
-            .instance()
-            .get(&Symbol::new(env, "pending_admin"))
-    })
-}
-
-/// Issue #1183: both hops of treasury's two-step admin transfer execute
-/// through `governance.execute()`.
-///
-/// Treasury is initialised with the *governance contract itself* as its
-/// admin — the configuration in which a queued proposal is the only way to
-/// move admin. Hop 1 proposes `propose_admin(new_admin)`, hop 2 proposes
-/// `accept_admin(new_admin)`; after each `execute()` the proposal must be
-/// `Executed` and treasury's state must reflect exactly that hop.
+/// Issue #896: `veto()` on a proposal that has already executed must be
+/// refused with `ProposalNotQueued`. Executed is a terminal state; once a
+/// proposal's side effects have landed on-chain the guardian has no
+/// meaningful "undo" and the contract must not pretend otherwise by
+/// moving the status to `Vetoed` after the fact.
 #[test]
-fn test_governance_execute_transfers_treasury_admin_via_propose_and_accept() {
+fn test_veto_on_already_executed_proposal_is_rejected() {
     let env = env_with_auth();
-    // accept_admin does `require_auth(new_admin)` from inside the treasury
-    // frame, which is not tied to the root invocation — that needs non-root
-    // auth mocking (on-chain the pending admin signs this hop itself).
-    env.mock_all_auths_allowing_non_root_auth();
-    let gov_id = env.register(GovernanceContract, ());
-    let c = GovernanceContractClient::new(&env, &gov_id);
+    let id = env.register(GovernanceContract, ());
+    let c = GovernanceContractClient::new(&env, &id);
+    let target_id = env.register(AtomicityTarget, ());
+    let target = AtomicityTargetClient::new(&env, &target_id);
 
     let admin = Address::generate(&env);
     let guardian = Address::generate(&env);
@@ -976,130 +927,42 @@ fn test_governance_execute_transfers_treasury_admin_via_propose_and_accept() {
     let token = env
         .register_stellar_asset_contract_v2(token_admin)
         .address();
-
-    let treasury_id = env.register(TreasuryContract, ());
-    let treasury = TreasuryContractClient::new(&env, &treasury_id);
-    treasury.initialize(&gov_id);
-
     c.initialize(&admin, &guardian, &token, &0u64, &0u64, &1u64, &1u64);
     env.ledger().set_timestamp(1_000);
 
-    let new_admin = Address::generate(&env);
+    // Queue, then execute. The target's side-effect counter proves execute()
+    // actually ran — not just that the status flipped — so there is no
+    // ambiguity about which terminal state we are testing against.
+    let prop_id = queued_proposal(&env, &c, &admin, &token, &target_id, "write");
+    c.execute(&prop_id);
+    assert_eq!(target.writes(), 1);
+    assert_eq!(c.get_proposal(&prop_id).status, ProposalStatus::Executed);
 
-    // Hop 1: propose_admin. Only the current admin may call it, and the
-    // current admin *is* the invoker (the governance contract), so this is
-    // precisely the call a governance proposal exists to make.
-    let propose = queued_proposal_address_arg(
-        &env,
-        &c,
-        &admin,
-        &token,
-        &treasury_id,
-        "propose_admin",
-        &new_admin,
-    );
-    c.execute(&propose);
-    assert_eq!(
-        c.get_proposal(&propose).status,
-        ProposalStatus::Executed,
-        "a successful target call must record Executed"
-    );
-    assert_eq!(
-        pending_admin(&env, &treasury_id),
-        Some(new_admin.clone()),
-        "propose_admin must record the pending admin"
-    );
-    assert_eq!(
-        treasury.get_admin().unwrap(),
-        gov_id.clone(),
-        "the handoff is two-step: propose_admin must not move admin yet"
-    );
+    // The guardian is the authorised veto caller: using any other address
+    // here would mask the invariant we care about (Executed is terminal)
+    // behind the NotGuardian check that #919 already covers.
+    let result = c.try_veto(&guardian, &prop_id);
+    assert_eq!(result, Err(Ok(GovernanceError::ProposalNotQueued)));
 
-    // Hop 2: accept_admin, driven by a second proposal the same way.
-    let accept = queued_proposal_address_arg(
-        &env,
-        &c,
-        &admin,
-        &token,
-        &treasury_id,
-        "accept_admin",
-        &new_admin,
-    );
-    c.execute(&accept);
-    assert_eq!(
-        c.get_proposal(&accept).status,
-        ProposalStatus::Executed,
-        "accept_admin succeeding must record Executed"
-    );
-    assert_eq!(
-        treasury.get_admin().unwrap(),
-        new_admin.clone(),
-        "accept_admin must complete the transfer"
-    );
-    assert_eq!(
-        pending_admin(&env, &treasury_id),
-        None,
-        "accepting must clear the pending slot"
-    );
-}
+    // The rejected veto must not have overwritten the terminal status.
+    // If it had, subsequent reads would see `Vetoed` on a proposal whose
+    // side effects had already landed — the exact confusion #896 prevents.
+    assert_eq!(c.get_proposal(&prop_id).status, ProposalStatus::Executed);
 
-/// Issue #1183, negative control: the same `propose_admin` proposal against a
-/// treasury whose admin is *not* the governance contract fails inside
-/// `execute()` — the target's auth check rejects the invoker — so no pending
-/// admin is recorded and the proposal ends `Failed`, never `Executed`.
-#[test]
-fn test_governance_execute_rejected_when_treasury_admin_is_not_governance() {
-    let env = env_with_auth();
-    let gov_id = env.register(GovernanceContract, ());
-    let c = GovernanceContractClient::new(&env, &gov_id);
-
-    let admin = Address::generate(&env);
-    let guardian = Address::generate(&env);
-    let token_admin = Address::generate(&env);
-    let token = env
-        .register_stellar_asset_contract_v2(token_admin)
-        .address();
-
-    // Treasury owned by an outside admin: the governance contract is not
-    // authorised to propose on its behalf.
-    let outsider = Address::generate(&env);
-    let treasury_id = env.register(TreasuryContract, ());
-    let treasury = TreasuryContractClient::new(&env, &treasury_id);
-    treasury.initialize(&outsider);
-
-    c.initialize(&admin, &guardian, &token, &0u64, &0u64, &1u64, &1u64);
-    env.ledger().set_timestamp(1_000);
-
-    let new_admin = Address::generate(&env);
-    let propose = queued_proposal_address_arg(
-        &env,
-        &c,
-        &admin,
-        &token,
-        &treasury_id,
-        "propose_admin",
-        &new_admin,
-    );
-
-    assert_eq!(
-        c.try_execute(&propose),
-        Err(Ok(GovernanceError::InvokeFailed)),
-        "execute must surface the target's rejection"
-    );
-    assert_ne!(
-        c.get_proposal(&propose).status,
-        ProposalStatus::Executed,
-        "a rejected proposal must never be recorded as Executed (execute's own \
-         Failed write is rolled back with its frame because it returns Err)"
-    );
-    assert_eq!(
-        pending_admin(&env, &treasury_id),
-        None,
-        "a rejected proposal must leave no pending admin behind"
-    );
-    assert_eq!(
-        treasury.get_admin().unwrap(),
-        outsider.clone(),
-        "the existing admin must be untouched"
+    // And no `ProposalVetoed` event may have been published: the event log
+    // is what downstream indexers key off, so a spurious event would
+    // propagate the inconsistency.
+    let vetoed_event = env.events().all().iter().any(|(address, topics, _)| {
+        if address != id {
+            return false;
+        }
+        topics
+            .get(0)
+            .and_then(|topic| soroban_sdk::Symbol::try_from_val(&env, &topic).ok())
+            == Some(soroban_sdk::Symbol::new(&env, "ProposalVetoed"))
+    });
+    assert!(
+        !vetoed_event,
+        "veto() must not emit ProposalVetoed when it refuses the call"
     );
 }

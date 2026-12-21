@@ -18,6 +18,8 @@ mod types;
 
 #[cfg(test)]
 mod test;
+#[cfg(test)]
+mod test_renew_third_party; // renew() callable by unrelated third address via sender allowance
 
 pub use types::{DataKey, Stream, StreamProposal};
 
@@ -190,7 +192,10 @@ impl StreamingContract {
     /// the stream has ended and its whole deposit is now claimed, the sender's
     /// reputation is credited (#944). Auto-renewing streams are credited by
     /// `renew` instead, so a cycle is never counted twice.
-    pub fn claim(env: Env, stream_id: u64) -> i128 {
+    pub fn claim(env: Env, stream_id: u64) -> Result<i128, StreamingError> {
+        if !storage::stream_id_exists(&env, stream_id) {
+            return Err(StreamingError::StreamNotFound);
+        }
         let mut stream = storage::get_stream(&env, stream_id);
         stream.recipient.require_auth();
 
@@ -222,13 +227,16 @@ impl StreamingContract {
         if completed {
             storage::increment_reputation(&env, &sender);
         }
-        claimable
+        Ok(claimable)
     }
 
     /// Cancel a stream. Vested tokens go to recipient; remainder goes back to sender.
     /// Emits `StreamCancelled` with sender, recipient, token, vested amount, and refund.
     /// Cancelled streams decrement the sender's reputation score.
-    pub fn cancel(env: Env, stream_id: u64) {
+    pub fn cancel(env: Env, stream_id: u64) -> Result<(), StreamingError> {
+        if !storage::stream_id_exists(&env, stream_id) {
+            return Err(StreamingError::StreamNotFound);
+        }
         let mut stream = storage::get_stream(&env, stream_id);
         stream.sender.require_auth();
 
@@ -260,6 +268,7 @@ impl StreamingContract {
             (Symbol::new(&env, "StreamCancelled"), stream_id),
             (stream.sender, stream.recipient, stream.token, claimable, refund),
         );
+        Ok(())
     }
 
     /// Pull-based auto-renewal (issue #8 fix, with keeper authorization in #821).
@@ -279,7 +288,10 @@ impl StreamingContract {
     ///
     /// Emits `StreamRenewed` with participants, token, flushed vested amount,
     /// renewed deposit, and the next cycle's start and end times.
-    pub fn renew(env: Env, stream_id: u64) {
+    pub fn renew(env: Env, stream_id: u64) -> Result<(), StreamingError> {
+        if !storage::stream_id_exists(&env, stream_id) {
+            return Err(StreamingError::StreamNotFound);
+        }
         let mut stream = storage::get_stream(&env, stream_id);
 
         assert!(
@@ -334,6 +346,7 @@ impl StreamingContract {
 
         // Reputation is incremented on each successful natural-completion + renewal.
         storage::increment_reputation(&env, &stream.sender);
+        Ok(())
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -537,9 +550,12 @@ impl StreamingContract {
         Ok(storage::get_stream(&env, stream_id))
     }
 
-    pub fn get_claimable(env: Env, stream_id: u64) -> i128 {
+    pub fn get_claimable(env: Env, stream_id: u64) -> Result<i128, StreamingError> {
+        if !storage::stream_id_exists(&env, stream_id) {
+            return Err(StreamingError::StreamNotFound);
+        }
         let stream = storage::get_stream(&env, stream_id);
-        Self::_claimable(&env, &stream)
+        Ok(Self::_claimable(&env, &stream))
     }
 
     pub fn get_proposal(env: Env, proposal_id: u64) -> Result<StreamProposal, StreamingError> {

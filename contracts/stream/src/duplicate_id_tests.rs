@@ -265,3 +265,71 @@ fn test_three_identical_params_unique_ids() {
     assert_eq!(c.get_stream(&id_b).id, id_b);
     assert_eq!(c.get_stream(&id_c).id, id_c);
 }
+
+// ── Test 6 ─────────────────────────────────────────────────────────────────────
+/// Mechanical parity check for the collision-retry derivation documented in
+/// `clone_stream_code.rs`: the retry perturbation is `nonce ^ (retry << 32)`
+/// bounded by `MAX_ID_RETRIES`.
+#[test]
+fn test_create_stream_retry_derivation_matches_clone_stream_code_formula() {
+    // The documented retry bound must match the contract's constant.
+    assert_eq!(
+        crate::MAX_ID_RETRIES, 8,
+        "MAX_ID_RETRIES must match the value documented for clone_stream_code.rs parity"
+    );
+
+    let nonces: [u64; 4] = [0, 1, 42, u64::MAX - 1];
+
+    for nonce in nonces {
+        for retry in 0..crate::MAX_ID_RETRIES {
+            let expected = nonce ^ ((retry as u64) << 32);
+            let derived = crate::derive_stream_id_for_retry(nonce, retry);
+            assert_eq!(
+                derived, expected,
+                "retry derivation mismatch for nonce={nonce}, retry={retry}"
+            );
+        }
+    }
+
+    // Retry 0 must leave the nonce untouched (base id).
+    for nonce in nonces {
+        assert_eq!(crate::derive_stream_id_for_retry(nonce, 0), nonce);
+    }
+}
+
+// ── Test 7 ─────────────────────────────────────────────────────────────────────
+/// End-to-end: force a collision on the base id and confirm `create_stream`
+/// falls through to the perturbed id matching `nonce ^ (retry << 32)`.
+#[test]
+fn test_create_stream_collision_retry_uses_perturbed_id() {
+    let t = setup();
+    let c = client(&t);
+
+    t.env.ledger().set_timestamp(777);
+
+    // First stream occupies the base id for nonce 5.
+    let id_first = c.create_stream(
+        &t.sender, &t.recipient, &t.token_id,
+        &10_000, &1_000, &false,
+        &params(5),
+    );
+    assert_eq!(id_first, 5, "base id for nonce 5 must be the nonce itself");
+
+    // Second stream with the same nonce must collide on the base id and retry.
+    let id_second = c.create_stream(
+        &t.sender, &t.recipient, &t.token_id,
+        &10_000, &1_000, &false,
+        &params(5),
+    );
+
+    let expected_retry_1 = 5u64 ^ (1u64 << 32);
+    assert_eq!(
+        id_second, expected_retry_1,
+        "collision retry must derive id as nonce ^ (retry << 32)"
+    );
+    assert_ne!(id_second, id_first);
+
+    // Both streams remain independently retrievable.
+    assert_eq!(c.get_stream(&id_first).id, id_first);
+    assert_eq!(c.get_stream(&id_second).id, id_second);
+}

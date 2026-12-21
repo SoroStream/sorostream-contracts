@@ -1,2 +1,8 @@
 [target.wasm32-unknown-unknown]
 rustflags = ["-C", "target-feature=-reference-types,-multivalue,-bulk-memory"]
+
+# Use rust-lld on Windows/GNU to avoid missing dlltool / ordinal-overflow issues.
+# Limit codegen units to 1 to keep peak memory inside Windows' paging budget.
+[target.x86_64-pc-windows-gnu]
+linker = "rust-lld"
+rustflags = ["-C", "linker-flavor=gnu-lld", "-C", "codegen-units=1"]
