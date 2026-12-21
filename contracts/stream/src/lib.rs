@@ -55,6 +55,10 @@ pub use roles::{AdminRole, RoleHolders};
 #[cfg(test)] mod issue_617_tests;
 #[cfg(test)] mod issue_620_tests;
 #[cfg(test)] mod issue_656_chaos_tests;
+#[cfg(test)] mod sender_lifetime_tests;           // Issue: lifetime count across all creation paths
+#[cfg(test)] mod new_sender_cap_tests;             // Issue: new-sender cap on scheduled & curve paths
+#[cfg(test)] mod holdback_double_settle_tests;     // Issue: double-settlement protection for holdback
+#[cfg(test)] mod update_stream_rate_max_duration_tests; // Issue: rate cut beyond max_duration
 
 // Test, benchmark, and fuzz modules are declared explicitly so files cannot silently
 // disappear from `cargo test`. `scripts/check_stream_test_modules.py` compares this
@@ -140,7 +144,7 @@ use storage::{
     read_max_future_start_offset, read_min_duration, read_pending_fee_proposal,
     read_version, record_migration, register_federation_address,
     remove_delegate, remove_fee_exempt, remove_from_blocklist,
-    remove_holdback,
+    remove_holdback, set_holdback,
     mark_stream_cancelled, is_stream_cancelled,
     remove_stream, remove_stream_tag, remove_token_from_whitelist, remove_tranches,
     stream_entry_value_size,
@@ -498,7 +502,6 @@ fn maybe_emit_expiry_notification(env: &Env, stream: &Stream) {
 }
 
 // ── Feature (b): new-sender cap check ────────────────────────────────────────
-#[allow(dead_code)]
 fn check_new_sender_cap(env: &Env, sender: &Address) -> Result<(), StreamError> {
     if is_sender_promoted(env, sender) { return Ok(()); }
     let cap = get_new_sender_stream_cap(env);
@@ -508,7 +511,6 @@ fn check_new_sender_cap(env: &Env, sender: &Address) -> Result<(), StreamError> 
     Ok(())
 }
 
-#[allow(dead_code)]
 fn post_create_sender_accounting(env: &Env, sender: &Address) {
     let was_promoted = is_sender_promoted(env, sender);
     increment_sender_lifetime_count(env, sender);
@@ -2016,6 +2018,11 @@ impl SoroStreamContract {
         };
 
         save_stream(&env, &stream);
+        // Write the holdback escrow key so release_holdback / claw_back_holdback
+        // can retrieve the correct amount via get_holdback.
+        if options.holdback_amount > 0 {
+            set_holdback(&env, stream_id, options.holdback_amount);
+        }
         extend_instance_ttl(&env);
         index_by_sender(&env, &sender, stream_id);
         index_by_recipient(&env, &recipient, stream_id);
@@ -2045,6 +2052,8 @@ impl SoroStreamContract {
 
         // Update sender's last stream creation time (Issue #239)
         set_sender_last_creation_time(&env, &sender, now);
+        // Increment lifetime count and emit SenderPromoted if threshold crossed.
+        post_create_sender_accounting(&env, &sender);
 
         events::stream_created(
             &env, stream_id, &sender, &recipient, amount, flow_rate, end_time,
@@ -2371,6 +2380,7 @@ impl SoroStreamContract {
         increment_sender_active_count(&env, &sender); // feat/37
 
         set_sender_last_creation_time(&env, &sender, now);
+        post_create_sender_accounting(&env, &sender);
 
         events::stream_created(
             &env, stream_id, &sender, &recipient, amount, flow_rate, end_time, false, &None,
@@ -2645,6 +2655,7 @@ impl SoroStreamContract {
         increment_token_stream_count(&env, &stream.token);
         increment_sender_active_count(&env, &sender); // feat/37
 
+        post_create_sender_accounting(&env, &sender);
         events::tranche_stream_created(&env, stream_id, &sender, tranche_count, deposit);
         events::stream_created(&env, stream_id, &sender, &recipient, deposit, 0, end_time, false, &None);
 
@@ -2863,6 +2874,9 @@ impl SoroStreamContract {
             increment_sender_active_count(&env, &sender); // feat/37
         }
 
+        // Lifetime count always increments regardless of escrow hold state.
+        post_create_sender_accounting(&env, &sender);
+
         if escrow_hold {
             events::stream_placed_in_escrow(&env, stream_id, &sender, &recipient, amount);
         } else {
@@ -3061,6 +3075,7 @@ impl SoroStreamContract {
         increment_token_stream_count(&env, &stream.token);
         increment_sender_active_count(&env, &sender); // feat/37
 
+        post_create_sender_accounting(&env, &sender);
         events::stream_created(
             &env, stream_id, &sender, &recipient, deposit, 0, end_time, false, &None,
         );
@@ -7907,6 +7922,7 @@ impl SoroStreamContract {
             increment_token_stream_count(&env, &stream_token);
             increment_sender_active_count(&env, &sender); // feat/37
 
+            post_create_sender_accounting(&env, &sender);
             events::stream_created(
                 &env, stream_id, &sender, &recipient, amount, flow_rate, end_time, false, &None,
             );
