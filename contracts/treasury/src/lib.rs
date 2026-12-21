@@ -100,7 +100,6 @@ impl TreasuryContract {
         if read_admin(&env).is_some() {
             return Err(TreasuryError::AlreadyInitialized);
         }
-
         env.storage()
             .instance()
             .set(&Symbol::new(&env, ADMIN_KEY), &admin);
