@@ -43,6 +43,41 @@ pub enum ProxyError {
     /// The supplied implementation WASM hash is the all-zero value, which can
     /// never correspond to a deployed WASM blob.
     InvalidImplHash = 7,
+    /// `migrate` was given a `from_version` or `to_version` that is not a
+    /// well-formed version string (see [`is_valid_version`]).
+    InvalidVersionFormat = 8,
+}
+
+/// Longest accepted `migrate` version string, in bytes.
+pub const MAX_VERSION_LEN: u32 = 32;
+
+/// Returns `true` if `version` follows the migration version convention (#1069):
+/// an optional lowercase `v` followed by one to three dot-separated decimal
+/// components, e.g. `1`, `v2`, `1.0`, `v1.2.3`. At most [`MAX_VERSION_LEN`]
+/// bytes; no signs, whitespace, empty components or pre-release suffixes.
+pub fn is_valid_version(version: &String) -> bool {
+    let len = version.len();
+    if len == 0 || len > MAX_VERSION_LEN {
+        return false;
+    }
+    let mut buf = [0u8; MAX_VERSION_LEN as usize];
+    let bytes = &mut buf[..len as usize];
+    version.copy_into_slice(bytes);
+    let body: &[u8] = match bytes.split_first() {
+        Some((b'v', rest)) => rest,
+        _ => bytes,
+    };
+    if body.is_empty() {
+        return false;
+    }
+    let mut components = 0u32;
+    for component in body.split(|b| *b == b'.') {
+        if component.is_empty() || !component.iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+        components += 1;
+    }
+    components <= 3
 }
 
 fn read_admin(env: &Env) -> Option<Address> {
@@ -445,42 +480,50 @@ mod test {
     /// Mock implementation that records every migration forwarded to it, so a
     /// test can confirm exactly which version strings reached the
     /// implementation (and that rejected calls never did).
-    #[contract]
-    struct RecordingMigrationContract;
+    ///
+    /// Declared in its own module: `#[contractimpl]` generates a `__migrate`
+    /// export module per contract, and two contracts named `migrate` in the
+    /// same module collide (E0428).
+    pub mod recording {
+        use super::*;
 
-    #[contractimpl]
-    impl RecordingMigrationContract {
-        pub fn migrate(env: Env, from: String, to: String) -> Result<(), MockMigrationError> {
-            let count: u32 = env
-                .storage()
-                .instance()
-                .get(&Symbol::new(&env, "mig_count"))
-                .unwrap_or(0);
-            env.storage()
-                .instance()
-                .set(&Symbol::new(&env, "mig_count"), &(count + 1));
-            env.storage()
-                .instance()
-                .set(&Symbol::new(&env, "mig_from"), &from);
-            env.storage()
-                .instance()
-                .set(&Symbol::new(&env, "mig_to"), &to);
-            Ok(())
-        }
+        #[contract]
+        pub struct RecordingMigrationContract;
 
-        pub fn migration_count(env: Env) -> u32 {
-            env.storage()
-                .instance()
-                .get(&Symbol::new(&env, "mig_count"))
-                .unwrap_or(0)
-        }
+        #[contractimpl]
+        impl RecordingMigrationContract {
+            pub fn migrate(env: Env, from: String, to: String) -> Result<(), MockMigrationError> {
+                let count: u32 = env
+                    .storage()
+                    .instance()
+                    .get(&Symbol::new(&env, "mig_count"))
+                    .unwrap_or(0);
+                env.storage()
+                    .instance()
+                    .set(&Symbol::new(&env, "mig_count"), &(count + 1));
+                env.storage()
+                    .instance()
+                    .set(&Symbol::new(&env, "mig_from"), &from);
+                env.storage()
+                    .instance()
+                    .set(&Symbol::new(&env, "mig_to"), &to);
+                Ok(())
+            }
 
-        pub fn last_from(env: Env) -> Option<String> {
-            env.storage().instance().get(&Symbol::new(&env, "mig_from"))
-        }
+            pub fn migration_count(env: Env) -> u32 {
+                env.storage()
+                    .instance()
+                    .get(&Symbol::new(&env, "mig_count"))
+                    .unwrap_or(0)
+            }
 
-        pub fn last_to(env: Env) -> Option<String> {
-            env.storage().instance().get(&Symbol::new(&env, "mig_to"))
+            pub fn last_from(env: Env) -> Option<String> {
+                env.storage().instance().get(&Symbol::new(&env, "mig_from"))
+            }
+
+            pub fn last_to(env: Env) -> Option<String> {
+                env.storage().instance().get(&Symbol::new(&env, "mig_to"))
+            }
         }
     }
 

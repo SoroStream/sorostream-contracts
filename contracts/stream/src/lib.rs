@@ -55,6 +55,10 @@ pub use roles::{AdminRole, RoleHolders};
 #[cfg(test)] mod issue_617_tests;
 #[cfg(test)] mod issue_620_tests;
 #[cfg(test)] mod issue_656_chaos_tests;
+#[cfg(test)] mod sender_lifetime_tests;           // Issue: lifetime count across all creation paths
+#[cfg(test)] mod new_sender_cap_tests;             // Issue: new-sender cap on scheduled & curve paths
+#[cfg(test)] mod holdback_double_settle_tests;     // Issue: double-settlement protection for holdback
+#[cfg(test)] mod update_stream_rate_max_duration_tests; // Issue: rate cut beyond max_duration
 
 // Test, benchmark, and fuzz modules are declared explicitly so files cannot silently
 // disappear from `cargo test`. `scripts/check_stream_test_modules.py` compares this
@@ -67,16 +71,21 @@ pub use roles::{AdminRole, RoleHolders};
 #[cfg(test)] mod issue_647_tests;
 #[cfg(test)] mod issue_763_tests;
 #[cfg(test)] mod issue_1082_tests;
-#[cfg(test)] mod issue_query_streams_and_filter_tests;
-#[cfg(test)] mod issue_transfer_delegate_tests;
-#[cfg(test)] mod issue_simulate_claimable_boundary_tests;
+#[cfg(test)] mod issue_1174_1175_1176_1178_tests;
 #[cfg(test)] mod proptest_tests; // Restored property coverage for issue #806.
+#[cfg(test)] mod issue_629_tests; // feat/629-fee-timelock-clear
+#[cfg(test)] mod issue_630_tests; // feat/630-batch-topup-token-mismatch
+#[cfg(test)] mod issue_631_tests; // feat/631-sweep-expired-mixed-batch
+#[cfg(test)] mod issue_632_tests; // feat/632-max-deposit-topup-cap
 // test.rs is intentionally left dormant (not wired): its 254 create_stream
 // call sites predate the CreateStreamParams struct refactor and use a
 // flattened-argument calling convention the current contract signature no
 // longer accepts. Wiring it in without a full rewrite does not compile; see
 // TEST_MODULES.md.
 #[cfg(test)] mod testnet_integration_tests;
+#[cfg(test)] mod issue_tag_empty_string_tests;        // empty-string tag vs None-cleared: no collision
+#[cfg(test)] mod issue_pause_resume_exact_endtime_tests; // resume end_time exact across N cycles
+#[cfg(test)] mod issue_mark_expired_active_index_tests;  // both active views consistent after mark_expired
 
 use soroban_sdk::{
     contract, contractimpl, token, Address, Bytes, BytesN, Env, String, Vec, Symbol, IntoVal,
@@ -135,7 +144,7 @@ use storage::{
     read_max_future_start_offset, read_min_duration, read_pending_fee_proposal,
     read_version, record_migration, register_federation_address,
     remove_delegate, remove_fee_exempt, remove_from_blocklist,
-    remove_holdback,
+    remove_holdback, set_holdback,
     mark_stream_cancelled, is_stream_cancelled,
     remove_stream, remove_stream_tag, remove_token_from_whitelist, remove_tranches,
     stream_entry_value_size,
@@ -172,6 +181,21 @@ use storage::{
 // ── Helper: checked multiply ──────────────────────────────────────────────────
 fn checked_flow_amount(flow_rate: i128, elapsed: u64) -> Result<i128, StreamError> {
     flow_rate.checked_mul(elapsed as i128).ok_or(StreamError::Overflow)
+}
+
+/// Maximum number of collision-retry attempts performed by `create_stream`
+/// when the derived stream ID already exists.
+///
+/// Exposed at crate visibility so tests can pin the retry bound alongside the
+/// retry derivation formula (see `derive_retry_id`).
+pub(crate) const MAX_ID_RETRIES: u32 = 10;
+
+/// Derives the perturbed stream ID used on retry `retry` of `create_stream`.
+///
+/// The retry perturbation is `nonce ^ ((retry as u64) << 32)`, mirroring the
+/// collision-retry pattern documented in `clone_stream_code.rs`.
+pub(crate) fn derive_retry_id(nonce: u64, retry: u32) -> u64 {
+    nonce ^ ((retry as u64) << 32)
 }
 
 pub(crate) const MAX_STREAM_DURATION_SECONDS: u64 = 100 * 365 * 24 * 60 * 60;
@@ -478,7 +502,6 @@ fn maybe_emit_expiry_notification(env: &Env, stream: &Stream) {
 }
 
 // ── Feature (b): new-sender cap check ────────────────────────────────────────
-#[allow(dead_code)]
 fn check_new_sender_cap(env: &Env, sender: &Address) -> Result<(), StreamError> {
     if is_sender_promoted(env, sender) { return Ok(()); }
     let cap = get_new_sender_stream_cap(env);
@@ -488,7 +511,6 @@ fn check_new_sender_cap(env: &Env, sender: &Address) -> Result<(), StreamError> 
     Ok(())
 }
 
-#[allow(dead_code)]
 fn post_create_sender_accounting(env: &Env, sender: &Address) {
     let was_promoted = is_sender_promoted(env, sender);
     increment_sender_lifetime_count(env, sender);
@@ -1415,6 +1437,20 @@ impl SoroStreamContract {
     /// - `rate_override`: optional new flow rate in stroops/second.
     /// - `duration_override`: optional new duration in seconds.
     ///
+    /// # Override semantics (issue #1174)
+    ///
+    /// The overrides are independent and authoritative.  When *either* is
+    /// supplied, the clone's deposit is computed as exactly
+    /// `effective_rate * effective_duration` (each operand falling back to the
+    /// source rate / remaining duration only when its own override is `None`),
+    /// and the source's `deposit / flow_rate` relationship is not inherited.
+    /// So `rate_override = 2_500` together with `duration_override = 200`
+    /// yields `deposit = 500_000` and `end_time - start_time = 200` exactly —
+    /// `deposit == flow_rate * (end_time - start_time)` holds with no silent
+    /// rounding drift.  A pure clone (both overrides `None`) instead keeps the
+    /// source rate for the remaining duration and is funded with the remaining
+    /// unstreamed balance.
+    ///
     /// # Returns
     /// The ID of the newly created stream.
     pub fn clone_stream(
@@ -1982,6 +2018,11 @@ impl SoroStreamContract {
         };
 
         save_stream(&env, &stream);
+        // Write the holdback escrow key so release_holdback / claw_back_holdback
+        // can retrieve the correct amount via get_holdback.
+        if options.holdback_amount > 0 {
+            set_holdback(&env, stream_id, options.holdback_amount);
+        }
         extend_instance_ttl(&env);
         index_by_sender(&env, &sender, stream_id);
         index_by_recipient(&env, &recipient, stream_id);
@@ -2011,6 +2052,8 @@ impl SoroStreamContract {
 
         // Update sender's last stream creation time (Issue #239)
         set_sender_last_creation_time(&env, &sender, now);
+        // Increment lifetime count and emit SenderPromoted if threshold crossed.
+        post_create_sender_accounting(&env, &sender);
 
         events::stream_created(
             &env, stream_id, &sender, &recipient, amount, flow_rate, end_time,
@@ -2337,6 +2380,7 @@ impl SoroStreamContract {
         increment_sender_active_count(&env, &sender); // feat/37
 
         set_sender_last_creation_time(&env, &sender, now);
+        post_create_sender_accounting(&env, &sender);
 
         events::stream_created(
             &env, stream_id, &sender, &recipient, amount, flow_rate, end_time, false, &None,
@@ -2611,6 +2655,7 @@ impl SoroStreamContract {
         increment_token_stream_count(&env, &stream.token);
         increment_sender_active_count(&env, &sender); // feat/37
 
+        post_create_sender_accounting(&env, &sender);
         events::tranche_stream_created(&env, stream_id, &sender, tranche_count, deposit);
         events::stream_created(&env, stream_id, &sender, &recipient, deposit, 0, end_time, false, &None);
 
@@ -2829,6 +2874,9 @@ impl SoroStreamContract {
             increment_sender_active_count(&env, &sender); // feat/37
         }
 
+        // Lifetime count always increments regardless of escrow hold state.
+        post_create_sender_accounting(&env, &sender);
+
         if escrow_hold {
             events::stream_placed_in_escrow(&env, stream_id, &sender, &recipient, amount);
         } else {
@@ -3027,6 +3075,7 @@ impl SoroStreamContract {
         increment_token_stream_count(&env, &stream.token);
         increment_sender_active_count(&env, &sender); // feat/37
 
+        post_create_sender_accounting(&env, &sender);
         events::stream_created(
             &env, stream_id, &sender, &recipient, deposit, 0, end_time, false, &None,
         );
@@ -3497,7 +3546,12 @@ impl SoroStreamContract {
         Ok(())
     }
 
-    /// Updates metadata URI for a stream.
+    /// Updates the durable metadata URI for a stream.
+    ///
+    /// Stored in the persistent stream record: it never expires on its own and
+    /// only changes here (pass `None` to clear). This is the long-lived
+    /// counterpart of `update_metadata`, whose blob self-destructs after ~24
+    /// hours — see the two-mechanism note on `get_metadata` in `interface.rs`.
     pub fn update_metadata_uri(
         env: Env,
         sender: Address,
@@ -3667,6 +3721,12 @@ impl SoroStreamContract {
     }
 
     /// Releases a milestone, making its funds claimable by the recipient.
+    ///
+    /// Sender-gated streams only (`milestone_approver` must be `None`).
+    /// Emits `MilestoneReleased` — deliberately a different event name from
+    /// `approve_milestone`'s `MilestoneApproved`, so off-chain consumers can
+    /// tell the two paths apart even though both set the milestone to
+    /// `Released`.
     pub fn release_milestone(
         env: Env,
         stream_id: u64,
@@ -5886,6 +5946,23 @@ impl SoroStreamContract {
 
     /// Partially cancels an active stream by reclaiming `cancel_amount` from the unstreamed
     /// remainder.
+    /// Partially cancels a stream: refunds `cancel_amount` of the unstreamed
+    /// remainder to the refund recipient and restarts the leftover balance as
+    /// a brand-new stream.
+    ///
+    /// # Return value (issue #1175)
+    ///
+    /// Returns the **stream id of the newly created continuation stream**, not
+    /// a refunded token amount.  Token amounts elsewhere in this codebase are
+    /// `i128`; this `u64` is an id, so `Ok(id)` feeds straight back into
+    /// `get_stream` / `withdraw`.  The refunded `cancel_amount` leaves the
+    /// contract as an `i128` token transfer and is reported by the
+    /// `StreamPartialCancelled` event together with the continuation's new
+    /// deposit.
+    ///
+    /// This is why `partial_cancel_stream` returns `u64` while `cancel_stream`
+    /// returns `()`: cancellation alone creates no follow-on stream to refer
+    /// to, whereas a partial cancellation does.
     pub fn partial_cancel_stream(
         env: Env,
         stream_id: u64,
@@ -6033,6 +6110,16 @@ impl SoroStreamContract {
     }
 
     /// Adds more tokens to an existing stream, extending its end time proportionally.
+    ///
+    /// # Token identity (issue #1176)
+    ///
+    /// `token` must equal the token the stream was created with.  A stream's
+    /// deposit, claimable balance, escrow, and refunds all settle in that one
+    /// asset, so accepting a different token here would credit `deposit` and
+    /// `end_time` in one asset while every later transfer uses the other.  The
+    /// mismatch is rejected with `StreamError::InvalidDuration` before any
+    /// token transfer or state write, leaving balances, `deposit`, and
+    /// `end_time` untouched.
     pub fn top_up(
         env: Env,
         stream_id: u64,
@@ -6976,6 +7063,14 @@ impl SoroStreamContract {
 
     /// Returns the amount of tokens currently claimable by the recipient.
     ///
+    /// # Net-of-claims, not gross accrual (issue #1178)
+    ///
+    /// This is the *net* figure: the amount accrued since `last_withdraw_time`
+    /// **minus everything already withdrawn**, capped by the deposit still
+    /// undistributed.  After a withdrawal it drops back to (about) zero and
+    /// regrows from `last_withdraw_time`.  Use [`Self::get_accrued_balance`]
+    /// for the gross amount, which ignores prior withdrawals.
+    ///
     /// # Issue #13 — Cliff enforcement
     /// Returns `0` if the current ledger timestamp is strictly before `cliff_time`.
     /// Once `cliff_time` is reached, the full linear progression from `start_time`
@@ -7151,6 +7246,15 @@ impl SoroStreamContract {
     }
 
     /// Returns the total amount accrued to a stream so far, ignoring prior withdrawals.
+    ///
+    /// # Gross accrual, not net-of-claims (issue #1178)
+    ///
+    /// [`Self::get_claimable`] answers "how much can the recipient withdraw
+    /// now?" (measured from `last_withdraw_time`, net of `total_withdrawn`);
+    /// this answers "how much has vested overall?" (measured from
+    /// `start_time`).  The two are equal until the first withdrawal, after
+    /// which — while the escrow cap has not bound —
+    /// `get_accrued_balance == get_claimable + total_withdrawn`.
     ///
     /// Unlike [`Self::get_claimable`], this reports the gross accrued value: prior
     /// withdrawals are not subtracted, the result is only capped by the deposit that
@@ -7829,6 +7933,7 @@ impl SoroStreamContract {
             increment_token_stream_count(&env, &stream_token);
             increment_sender_active_count(&env, &sender); // feat/37
 
+            post_create_sender_accounting(&env, &sender);
             events::stream_created(
                 &env, stream_id, &sender, &recipient, amount, flow_rate, end_time, false, &None,
             );
@@ -8463,11 +8568,19 @@ impl SoroStreamContract {
     }
 
     /// Gets the metadata URI for a stream, if set.
+    ///
+    /// Durable (persistent `Stream.options` field): no expiry, unlike the
+    /// temporary blob returned by `get_metadata`.
     pub fn get_metadata_uri(env: Env, stream_id: u64) -> Option<String> {
         load_stream(&env, stream_id).and_then(|s| s.options.metadata_uri)
     }
 
     /// Gets the temporary metadata blob for a stream, if it has not expired.
+    ///
+    /// The blob lives in temporary storage for ~24 hours (17 280 ledgers) after
+    /// each `update_metadata` call and then disappears on its own, so `None`
+    /// here means "never set or expired" — not "cleared". Use `get_metadata_uri`
+    /// for anything that must outlive that window.
     pub fn get_metadata(env: Env, stream_id: u64) -> Option<Bytes> {
         get_stream_metadata(&env, stream_id)
     }

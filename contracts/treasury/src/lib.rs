@@ -100,10 +100,6 @@ impl TreasuryContract {
         if read_admin(&env).is_some() {
             return Err(TreasuryError::AlreadyInitialized);
         }
-        
-        // Validate that admin is not a burn address
-        validate_treasury_address(&env, &admin).expect("invalid admin address");
-        
         env.storage()
             .instance()
             .set(&Symbol::new(&env, ADMIN_KEY), &admin);
@@ -712,6 +708,82 @@ mod test {
         let zero_addr = Address::from_string(&soroban_sdk::String::from_str(&env, "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"));
         let result = c.try_initialize(&zero_addr);
         assert_eq!(result, Err(Ok(TreasuryError::InvalidTreasuryAddress)));
+    }
+
+    /// Issue #1045: with the redundant second `validate_treasury_address`
+    /// `.expect()` removed from `initialize`, a burn/zero admin address must
+    /// be rejected through the typed error path (`?`), never via a panic.
+    #[test]
+    fn test_initialize_burn_addresses_return_typed_error() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let treasury_id = env.register(TreasuryContract, ());
+        let c = TreasuryContractClient::new(&env, &treasury_id);
+
+        let zero_account = Address::from_string(&soroban_sdk::String::from_str(
+            &env,
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+        ));
+        let zero_contract = Address::from_string(&soroban_sdk::String::from_str(
+            &env,
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+        ));
+
+        for burn in [zero_account, zero_contract] {
+            let result = c.try_initialize(&burn);
+            assert_eq!(result, Err(Ok(TreasuryError::InvalidTreasuryAddress)));
+            // A rejected initialization must not leave an admin behind.
+            assert_eq!(c.get_admin(), None);
+        }
+    }
+
+    /// Issue #1045: a valid admin still initializes successfully through the
+    /// single-validation path.
+    #[test]
+    fn test_initialize_valid_admin_succeeds() {
+        let t = setup();
+        let c = TreasuryContractClient::new(&t.env, &t.treasury_id);
+
+        assert_eq!(c.try_initialize(&t.admin), Ok(Ok(())));
+        assert_eq!(c.get_admin(), Some(t.admin.clone()));
+    }
+
+    /// Issue #1045 regression: removing the redundant second validation call
+    /// must not change observable behavior — invalid admins are rejected with
+    /// the typed error, valid admins are accepted, and a second `initialize`
+    /// returns `AlreadyInitialized`.
+    #[test]
+    fn test_initialize_single_validation_path_regression() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let treasury_id = env.register(TreasuryContract, ());
+        let c = TreasuryContractClient::new(&env, &treasury_id);
+
+        let zero_account = Address::from_string(&soroban_sdk::String::from_str(
+            &env,
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+        ));
+        assert_eq!(
+            c.try_initialize(&zero_account),
+            Err(Ok(TreasuryError::InvalidTreasuryAddress))
+        );
+        assert_eq!(
+            c.try_initialize(&treasury_id),
+            Err(Ok(TreasuryError::InvalidTreasuryAddress))
+        );
+        assert_eq!(c.get_admin(), None);
+
+        let admin = Address::generate(&env);
+        assert_eq!(c.try_initialize(&admin), Ok(Ok(())));
+        assert_eq!(c.get_admin(), Some(admin.clone()));
+
+        // Re-initializing with a valid address is rejected as already initialized.
+        let other = Address::generate(&env);
+        assert_eq!(
+            c.try_initialize(&other),
+            Err(Ok(TreasuryError::AlreadyInitialized))
+        );
+        assert_eq!(c.get_admin(), Some(admin));
     }
 
     #[test]

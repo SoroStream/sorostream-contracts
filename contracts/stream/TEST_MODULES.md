@@ -22,6 +22,7 @@ This inventory records the current state. The dormant-file history prompted issu
 | `event_versioning_tests.rs` | Wired |
 | `feature_tests.rs` | Dormant |
 | `grace_period_tests.rs` | Dormant |
+| `holdback_double_settle_tests.rs` | Wired |
 | `integration_tests.rs` | Wired |
 | `issue_37_tests.rs` | Wired |
 | `issue_39_tests.rs` | Wired |
@@ -68,8 +69,10 @@ This inventory records the current state. The dormant-file history prompted issu
 | `issue_763_tests.rs` | Wired |
 | `issue_78_modify_flow_rate_tests.rs` | Wired |
 | `issue_1082_tests.rs` | Wired |
+| `issue_1174_1175_1176_1178_tests.rs` | Wired |
 | `issue_815_admin_uninitialized_tests.rs` | Wired |
 | `lifecycle_integration_tests.rs` | Dormant |
+| `new_sender_cap_tests.rs` | Wired |
 | `oracle_rate_adjustment_tests.rs` | Dormant |
 | `paginated_recipient_tests.rs` | Dormant |
 | `proptest_tests.rs` | Wired |
@@ -78,6 +81,7 @@ This inventory records the current state. The dormant-file history prompted issu
 | `renewal_limit_tests.rs` | Wired |
 | `role_cost_bench.rs` | Wired |
 | `role_holders_tests.rs` | Dormant |
+| `sender_lifetime_tests.rs` | Wired |
 | `sender_whitelist_tests.rs` | Dormant |
 | `storage_bench.rs` | Dormant |
 | `storage_layout_snapshot_tests.rs` | Dormant |
@@ -90,6 +94,7 @@ This inventory records the current state. The dormant-file history prompted issu
 | `test.rs` | Dormant |
 | `testnet_integration_tests.rs` | Wired |
 | `tranche_oracle_tests.rs` | Dormant |
+| `update_stream_rate_max_duration_tests.rs` | Wired |
 | `upgrade_migration_tests.rs` | Dormant |
 | `upgrade_proposal_tests.rs` | Dormant |
 

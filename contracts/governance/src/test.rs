@@ -7,6 +7,7 @@ use soroban_sdk::{
     testutils::{Address as _, Events, Ledger},
     Address, Env, IntoVal, TryFromVal,
 };
+use sorostream_treasury::{TreasuryContract, TreasuryContractClient};
 
 fn env_with_auth() -> Env {
     let env = Env::default();
@@ -905,4 +906,63 @@ fn test_proposal_count_stable_after_cancel_and_veto() {
     let next_id = c.create_proposal(&admin, &target, &function, &calldata);
     assert_eq!(next_id, vetoed_id + 1);
     assert_eq!(c.proposal_count(), 3);
+}
+
+/// Issue #896: `veto()` on a proposal that has already executed must be
+/// refused with `ProposalNotQueued`. Executed is a terminal state; once a
+/// proposal's side effects have landed on-chain the guardian has no
+/// meaningful "undo" and the contract must not pretend otherwise by
+/// moving the status to `Vetoed` after the fact.
+#[test]
+fn test_veto_on_already_executed_proposal_is_rejected() {
+    let env = env_with_auth();
+    let id = env.register(GovernanceContract, ());
+    let c = GovernanceContractClient::new(&env, &id);
+    let target_id = env.register(AtomicityTarget, ());
+    let target = AtomicityTargetClient::new(&env, &target_id);
+
+    let admin = Address::generate(&env);
+    let guardian = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+    c.initialize(&admin, &guardian, &token, &0u64, &0u64, &1u64, &1u64);
+    env.ledger().set_timestamp(1_000);
+
+    // Queue, then execute. The target's side-effect counter proves execute()
+    // actually ran — not just that the status flipped — so there is no
+    // ambiguity about which terminal state we are testing against.
+    let prop_id = queued_proposal(&env, &c, &admin, &token, &target_id, "write");
+    c.execute(&prop_id);
+    assert_eq!(target.writes(), 1);
+    assert_eq!(c.get_proposal(&prop_id).status, ProposalStatus::Executed);
+
+    // The guardian is the authorised veto caller: using any other address
+    // here would mask the invariant we care about (Executed is terminal)
+    // behind the NotGuardian check that #919 already covers.
+    let result = c.try_veto(&guardian, &prop_id);
+    assert_eq!(result, Err(Ok(GovernanceError::ProposalNotQueued)));
+
+    // The rejected veto must not have overwritten the terminal status.
+    // If it had, subsequent reads would see `Vetoed` on a proposal whose
+    // side effects had already landed — the exact confusion #896 prevents.
+    assert_eq!(c.get_proposal(&prop_id).status, ProposalStatus::Executed);
+
+    // And no `ProposalVetoed` event may have been published: the event log
+    // is what downstream indexers key off, so a spurious event would
+    // propagate the inconsistency.
+    let vetoed_event = env.events().all().iter().any(|(address, topics, _)| {
+        if address != id {
+            return false;
+        }
+        topics
+            .get(0)
+            .and_then(|topic| soroban_sdk::Symbol::try_from_val(&env, &topic).ok())
+            == Some(soroban_sdk::Symbol::new(&env, "ProposalVetoed"))
+    });
+    assert!(
+        !vetoed_event,
+        "veto() must not emit ProposalVetoed when it refuses the call"
+    );
 }

@@ -600,6 +600,24 @@ fn test_get_intents_lists_retain_executed_intent_after_expiry() {
         super::IntentStatus::Executed
     );
 
+    // Move past the expiry: the intent is now both executed and expired.
+    env.ledger().set_timestamp(expiry + 1);
+
+    // It remains discoverable through both indexes, exactly once each.
+    let by_proposer = c.get_intents_by_proposer(&owner, &0u32, &10u32);
+    assert_eq!(by_proposer.len(), 1);
+    assert!(by_proposer.contains(&intent_id));
+
+    let by_target = c.get_intents_by_target(&target_id, &0u32, &10u32);
+    assert_eq!(by_target.len(), 1);
+    assert!(by_target.contains(&intent_id));
+
+    // And its recorded status is still Executed, not pruned or rewritten.
+    assert_eq!(
+        c.get_intent(&intent_id).status,
+        super::IntentStatus::Executed
+    );
+}
 
 #[test]
 fn test_initialize_rejects_duplicate_owner_address() {
