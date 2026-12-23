@@ -557,6 +557,14 @@ pub trait SoroStreamInterface {
     fn remove_fee_exempt(env: Env, addr: Address) -> Result<(), StreamError>;
     fn is_fee_exempt(env: Env, addr: Address) -> bool;
     fn get_fees_collected(env: Env, token: Address) -> i128;
+    /// Transfers all accumulated `token` fees to `destination` and resets the counter.
+    ///
+    /// Uses a plain `token.transfer`, **not** `treasury.deposit()`. When `destination`
+    /// happens to be the treasury contract's address, the tokens physically arrive at
+    /// the treasury, but the treasury's internal per-token balance
+    /// (`treasury.get_balance`) is **not** updated — stream-contract fees bypass
+    /// treasury's balance-tracking entirely unless followed by an explicit
+    /// `treasury.deposit(token, amount)`.
     fn sweep_fees(env: Env, token: Address, destination: Address) -> Result<(), StreamError>;
 
     /// Returns the reward points accumulated by an address (issue #516).
