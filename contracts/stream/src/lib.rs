@@ -72,6 +72,15 @@ pub use roles::{AdminRole, RoleHolders};
 #[cfg(test)] mod issue_763_tests;
 #[cfg(test)] mod issue_1082_tests;
 #[cfg(test)] mod issue_1174_1175_1176_1178_tests;
+#[cfg(test)] mod issue_1181_1182_tests;
+#[cfg(test)] mod issue_1152_1153_1154_1155_tests; // #1152 prune admin-auth, #1153 prune skip nonexistent, #1154 read-vs-creation rate limits, #1155 federation error parity
+#[cfg(test)] mod issue_282_recover_expired_tests;
+#[cfg(test)] mod issue_284_blocklist_tests;
+#[cfg(test)] mod issue_batch_cancel_streams_tests;
+#[cfg(test)] mod issue_fee_exempt_collected_tests;
+#[cfg(test)] mod issue_query_streams_and_filter_tests;
+#[cfg(test)] mod issue_simulate_claimable_boundary_tests;
+#[cfg(test)] mod issue_transfer_delegate_tests;
 #[cfg(test)] mod proptest_tests; // Restored property coverage for issue #806.
 #[cfg(test)] mod issue_629_tests; // feat/629-fee-timelock-clear
 #[cfg(test)] mod issue_630_tests; // feat/630-batch-topup-token-mismatch
