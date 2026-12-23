@@ -380,7 +380,7 @@ pub trait SoroStreamInterface {
     fn estimate_stream_rent_cost(
         env: Env,
         stream_id: u64,
-        rent_rate_stroops_per_kib_per_ledger: i128,
+        rent_rate_per_kib_per_ledger: i128,
         ledgers: u32,
     ) -> Result<i128, StreamError>;
     /// Returns up to the last 10 persisted lifecycle transitions, oldest first.

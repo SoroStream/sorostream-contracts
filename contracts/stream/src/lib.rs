@@ -86,6 +86,15 @@ pub use roles::{AdminRole, RoleHolders};
 #[cfg(test)] mod issue_tag_empty_string_tests;        // empty-string tag vs None-cleared: no collision
 #[cfg(test)] mod issue_pause_resume_exact_endtime_tests; // resume end_time exact across N cycles
 #[cfg(test)] mod issue_mark_expired_active_index_tests;  // both active views consistent after mark_expired
+#[cfg(test)] mod issue_1151_tests;                        // feat/1151 — trait/impl parameter-name alignment
+#[cfg(test)] mod issue_1181_1182_tests;                   // feat/1181-1182 — metadata expiry + milestone event naming
+#[cfg(test)] mod issue_282_recover_expired_tests;         // feat/282 — recover_expired ledger boundary
+#[cfg(test)] mod issue_284_blocklist_tests;               // feat/284 — blocklist symmetric enforcement
+#[cfg(test)] mod issue_batch_cancel_streams_tests;        // feat/batch-cancel — batch_cancel_streams 21+ streams
+#[cfg(test)] mod issue_fee_exempt_collected_tests;        // feat/fee-exempt — fee-exemption trio with fees collected
+#[cfg(test)] mod issue_query_streams_and_filter_tests;    // feat/query — query_streams AND filter logic
+#[cfg(test)] mod issue_simulate_claimable_boundary_tests; // feat/simulate — simulate_claimable cliff boundary
+#[cfg(test)] mod issue_transfer_delegate_tests;           // feat/transfer — delegate state after sender/recipient transfer
 
 use soroban_sdk::{
     contract, contractimpl, token, Address, Bytes, BytesN, Env, String, Vec, Symbol, IntoVal,
@@ -6973,7 +6982,9 @@ impl SoroStreamContract {
 
     /// Estimates the XLM rent for the stream value over `ledgers` ledgers.
     ///
-    /// `rent_rate_per_kib_per_ledger` must be the current network rate.
+    /// `rent_rate_per_kib_per_ledger` is the current network rent rate in
+    /// **stroops per KiB per ledger** (match the name used in the
+    /// `SoroStreamInterface` trait declaration).
     /// The result is in stroops and covers the stream value only; it excludes
     /// the storage key and auxiliary index entries, so treat it as a baseline.
     pub fn estimate_stream_rent_cost(

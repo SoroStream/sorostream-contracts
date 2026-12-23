@@ -17,7 +17,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: contracts/stream/fuzz
+      - name: Cache cargo-fuzz binary
+        id: cache-cargo-fuzz
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
       - name: Install cargo-fuzz
+        if: steps.cache-cargo-fuzz.outputs.cache-hit != 'true'
         run: cargo install cargo-fuzz
       - name: Fuzz create_stream for 10,000,000 iterations
         working-directory: contracts/stream/fuzz

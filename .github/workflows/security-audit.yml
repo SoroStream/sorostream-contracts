@@ -1,5 +1,13 @@
 name: Weekly Security Audit
 
+# This workflow runs weekly and on demand. It is intentionally separate from
+# ci.yml: the per-PR security-audit job in ci.yml was removed (commit 2b22459)
+# because RUSTSEC-2026-0387 (crypto-bigint v0.5.5, a transitive dependency of
+# soroban-sdk) kept failing CI with an advisory that this repository cannot act
+# on without an SDK upgrade. The same advisory is suppressed here via audit.toml
+# so this weekly run does not keep surfacing the already-triaged advisory. Any
+# *new* advisories not listed in audit.toml will still cause this job to fail.
+
 on:
   schedule:
     - cron: '0 0 * * 1'
@@ -16,14 +24,17 @@ jobs:
       - name: Install cargo-audit
         run: cargo install cargo-audit
       - name: Run cargo audit
-        run: cargo audit
+        # --config audit.toml applies the ignore list in audit.toml.
+        # Known pre-existing transitive-dependency advisories are listed there
+        # with documented reasons; see commit 2b22459 for the original triage.
+        run: cargo audit --config audit.toml
       - name: Generate audit report
         if: always()
         run: |
           echo "# Security Audit Report" > audit-report.md
           echo "" >> audit-report.md
           echo "## Cargo Audit Results" >> audit-report.md
-          cargo audit --json >> audit-report.md || echo "No vulnerabilities found" >> audit-report.md
+          cargo audit --config audit.toml --json >> audit-report.md || echo "No vulnerabilities found" >> audit-report.md
       - name: Upload audit report
         if: always()
         uses: actions/upload-artifact@v4
