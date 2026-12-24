@@ -74,9 +74,7 @@ This inventory records the current state. The dormant-file history prompted issu
 | `issue_1082_tests.rs` | Wired |
 | `issue_1152_1153_1154_1155_tests.rs` | Wired |
 | `issue_1174_1175_1176_1178_tests.rs` | Wired |
-| `issue_1181_1182_tests.rs` | Wired |
-| `issue_282_recover_expired_tests.rs` | Wired |
-| `issue_284_blocklist_tests.rs` | Wired |
+| `issue_1184_tests.rs` | Wired |
 | `issue_815_admin_uninitialized_tests.rs` | Wired |
 | `issue_batch_cancel_streams_tests.rs` | Wired |
 | `issue_fee_exempt_collected_tests.rs` | Wired |

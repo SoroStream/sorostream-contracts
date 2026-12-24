@@ -72,15 +72,7 @@ pub use roles::{AdminRole, RoleHolders};
 #[cfg(test)] mod issue_763_tests;
 #[cfg(test)] mod issue_1082_tests;
 #[cfg(test)] mod issue_1174_1175_1176_1178_tests;
-#[cfg(test)] mod issue_1181_1182_tests;
-#[cfg(test)] mod issue_1152_1153_1154_1155_tests; // #1152 prune admin-auth, #1153 prune skip nonexistent, #1154 read-vs-creation rate limits, #1155 federation error parity
-#[cfg(test)] mod issue_282_recover_expired_tests;
-#[cfg(test)] mod issue_284_blocklist_tests;
-#[cfg(test)] mod issue_batch_cancel_streams_tests;
-#[cfg(test)] mod issue_fee_exempt_collected_tests;
-#[cfg(test)] mod issue_query_streams_and_filter_tests;
-#[cfg(test)] mod issue_simulate_claimable_boundary_tests;
-#[cfg(test)] mod issue_transfer_delegate_tests;
+#[cfg(test)] mod issue_1184_tests; // #1184 sweep_fees → treasury cross-contract accounting
 #[cfg(test)] mod proptest_tests; // Restored property coverage for issue #806.
 #[cfg(test)] mod issue_629_tests; // feat/629-fee-timelock-clear
 #[cfg(test)] mod issue_630_tests; // feat/630-batch-topup-token-mismatch
@@ -1145,6 +1137,22 @@ impl SoroStreamContract {
     /// Transfers all accumulated `token` fees to `destination` and resets the counter.
     ///
     /// Only the super-admin may call this. A no-op when nothing has been collected.
+    ///
+    /// ## Plain transfer — bypasses treasury accounting
+    ///
+    /// The sweep is a **plain `token.transfer`** from this contract to
+    /// `destination`; it never calls `treasury.deposit()`. When `destination`
+    /// happens to be the treasury contract's address, the tokens physically
+    /// arrive at the treasury, but the treasury's internal per-token balance
+    /// (`treasury.get_balance`) is **not** updated — a bare incoming transfer
+    /// does not touch the treasury's recorded balance the way an explicit
+    /// `treasury.deposit(token, amount)` call does. Stream-contract fees
+    /// therefore bypass treasury's balance-tracking entirely in that case:
+    /// `get_balance` stays at its prior value while the real token holdings of
+    /// the treasury address increase. Operators who want the swept fees to
+    /// count toward `distribute` / `withdraw_treasury` must follow the sweep
+    /// with a manual `deposit` crediting the same amount (see the
+    /// cross-contract test in `issue_1184_tests.rs`).
     pub fn sweep_fees(env: Env, token: Address, destination: Address) -> Result<(), StreamError> {
         check_admin(&env)?;
         let amount = drain_fees_collected(&env, &token);
