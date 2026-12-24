@@ -7,7 +7,15 @@ unmaintained = "warn"
 yanked = "warn"
 notice = "warn"
 
-# To ignore a specific advisory, add an entry like:
-# [[advisories.ignore]]
-# id = "RUSTSEC-YYYY-NNNN"
-# reason = "no-fix-available"
+# RUSTSEC-2026-0387 — crypto-bigint v0.5.5 (transitive via soroban-sdk)
+#
+# This advisory is in a transitive dependency pulled in by the Soroban SDK,
+# not in code owned by this repository. Fixing it requires a Soroban SDK
+# upgrade that is out of scope here. The security-audit job in ci.yml was
+# intentionally removed (commit 2b22459) for exactly this reason. This ignore
+# entry keeps the weekly security-audit.yml workflow consistent with that
+# decision so it does not keep surfacing an already-triaged, unactionable
+# advisory on every run.
+[[advisories.ignore]]
+id = "RUSTSEC-2026-0387"
+reason = "Transitive dependency via soroban-sdk; no fix available without an SDK upgrade. Triaged and suppressed per maintainer decision (see commit 2b22459)."

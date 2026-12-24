@@ -24,6 +24,8 @@ This inventory records the current state. The dormant-file history prompted issu
 | `grace_period_tests.rs` | Dormant |
 | `holdback_double_settle_tests.rs` | Wired |
 | `integration_tests.rs` | Wired |
+| `issue_282_recover_expired_tests.rs` | Wired |
+| `issue_284_blocklist_tests.rs` | Wired |
 | `issue_37_tests.rs` | Wired |
 | `issue_39_tests.rs` | Wired |
 | `issue_401_tests.rs` | Dormant |
